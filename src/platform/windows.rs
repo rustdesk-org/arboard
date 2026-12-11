@@ -20,6 +20,7 @@ use windows_sys::Win32::Foundation::{
 
 const CFSTR_MIME_RICHTEXT: &str = "text/richtext";
 const CFSTR_MIME_PNG: &str = "image/png";
+const CFSTR_WIN_PNG: &str = "PNG";
 const CFSTR_MIME_SVG_XML: &str = "image/svg+xml";
 
 // If there're multiple threads or processes trying to access the clipboard at the same time,
@@ -54,14 +55,17 @@ fn map_error_code(msg: &str, error_code: clipboard_win::ErrorCode) -> Error {
 mod image_data {
 	use super::*;
 	use crate::common::ScopeGuard;
-	use image::{codecs::png::PngEncoder, ExtendedColorType, ImageEncoder};
+	use image::{
+		codecs::png::{PngDecoder, PngEncoder},
+		ExtendedColorType, ImageDecoder, ImageEncoder,
+	};
 	use std::{convert::TryInto, ffi::c_void, io, mem::size_of, ptr::copy_nonoverlapping};
 	use windows_sys::Win32::{
 		Foundation::HGLOBAL,
 		Graphics::Gdi::{
-			CreateDIBitmap, DeleteObject, GetDC, GetDIBits, BITMAPINFO, BITMAPINFOHEADER,
-			BITMAPV5HEADER, BI_BITFIELDS, BI_RGB, CBM_INIT, DIB_RGB_COLORS, HBITMAP, HDC,
-			LCS_GM_IMAGES, RGBQUAD,
+			CreateDIBitmap, DeleteObject, GetDC, GetDIBits, ReleaseDC, BITMAPINFO,
+			BITMAPINFOHEADER, BITMAPV5HEADER, BI_BITFIELDS, BI_RGB, CBM_INIT, DIB_RGB_COLORS,
+			HBITMAP, HDC, LCS_GM_IMAGES, RGBQUAD,
 		},
 		System::{
 			DataExchange::SetClipboardData,
@@ -170,8 +174,46 @@ mod image_data {
 	}
 
 	pub(super) fn add_png_file(buf: &[u8]) -> Result<(), Error> {
-		// Register PNG format.
-		let format_id = register_format_(CFSTR_MIME_PNG)?;
+		// Windows apps such as Office, Chromium and Qt look for the registered "PNG" format.
+		add_png_file_format(CFSTR_WIN_PNG, buf)?;
+		add_png_file_format(CFSTR_MIME_PNG, buf)
+	}
+
+	/// Adds CF_DIBV5 decoded from `buf`, so apps that only paste bitmaps get the image too.
+	/// Windows synthesizes CF_DIB and CF_BITMAP from it.
+	pub(super) fn add_cf_dibv5_from_png(buf: &[u8]) -> Result<(), Error> {
+		// The PNG may come from a peer, and a few KB can declare a huge image. Bound decoding the
+		// way RustDesk bounds a peer's RGBA data. The width limit is checked on the header,
+		// before the decoder sizes its row buffers from it.
+		const MAX_BYTES: u64 = 256 * 1024 * 1024;
+		let mut limits = image::io::Limits::default();
+		limits.max_alloc = Some(MAX_BYTES);
+		limits.max_image_width = Some(32 * 1024);
+		let decoder = PngDecoder::with_limits(io::Cursor::new(buf), limits)
+			.map_err(|e| into_unknown("failed to read png", e))?;
+		let (width, height) = decoder.dimensions();
+		if width == 0
+			|| height == 0
+			|| decoder.total_bytes() > MAX_BYTES
+			|| u64::from(width) * u64::from(height) > MAX_BYTES / 4
+		{
+			return Err(Error::unknown(format!(
+				"png of {width}x{height} is not added as CF_DIBV5"
+			)));
+		}
+		let image = image::DynamicImage::from_decoder(decoder)
+			.map_err(|e| into_unknown("failed to decode png", e))?
+			.into_rgba8();
+		let (width, height) = image.dimensions();
+		add_cf_dibv5(ImageRgba {
+			width: width as usize,
+			height: height as usize,
+			bytes: Cow::Owned(image.into_raw()),
+		})
+	}
+
+	fn add_png_file_format(format_name: &str, buf: &[u8]) -> Result<(), Error> {
+		let format_id = register_format_(format_name)?;
 
 		let data_size = buf.len();
 		let hdata = unsafe { global_alloc(data_size)? };
@@ -235,7 +277,13 @@ mod image_data {
 		unsafe {
 			let image_bytes = dibv5.as_ptr().offset(pixel_data_start) as *const _;
 			let hdc = get_screen_device_context()?;
+			let _release_dc = ScopeGuard::new(|| {
+				ReleaseDC(0, hdc);
+			});
 			let hbitmap = create_bitmap_from_dib(hdc, header as _, image_bytes)?;
+			let _delete_bitmap = ScopeGuard::new(|| {
+				DeleteObject(hbitmap);
+			});
 			// Now extract the pixels in a desired format
 			let w = header.bV5Width;
 			let h = header.bV5Height.abs();
@@ -716,9 +764,12 @@ impl<'clipboard> Get<'clipboard> {
 	}
 
 	fn image_png() -> Result<ImageData<'static>, Error> {
-		let format = register_format_(CFSTR_MIME_PNG)?;
+		let mut format = register_format_(CFSTR_MIME_PNG)?;
 		if !clipboard_win::is_format_avail(format) {
-			return Err(Error::ContentNotAvailable);
+			format = register_format_(CFSTR_WIN_PNG)?;
+			if !clipboard_win::is_format_avail(format) {
+				return Err(Error::ContentNotAvailable);
+			}
 		}
 
 		let mut data = Vec::new();
@@ -963,9 +1014,20 @@ impl<'clipboard> Set<'clipboard> {
 	fn image_(image: ImageData) -> Result<(), Error> {
 		match image {
 			ImageData::Rgba(image) => Self::image_rgba(image),
-			ImageData::Png(png) => image_data::add_png_file(&png),
+			ImageData::Png(png) => Self::image_png(&png),
 			ImageData::Svg(svg) => Self::image_svg(svg),
 		}
+	}
+
+	#[inline]
+	fn image_png(png: &[u8]) -> Result<(), Error> {
+		image_data::add_png_file(png)?;
+		// Most Win32 apps only paste bitmap formats. The PNG is already set, so a decode failure
+		// still leaves usable data on the clipboard.
+		if let Err(e) = image_data::add_cf_dibv5_from_png(png) {
+			log::warn!("Failed to add CF_DIBV5 for the PNG image: {}", e);
+		}
+		Ok(())
 	}
 
 	#[inline]
@@ -1013,6 +1075,8 @@ impl<'clipboard> Set<'clipboard> {
 			return Err(map_error_code("Failed to empty the clipboard", e));
 		};
 
+		let has_rgba =
+			data.iter().any(|item| matches!(item, ClipboardData::Image(ImageData::Rgba(_))));
 		for item in data.iter() {
 			match item {
 				ClipboardData::Text(text) => {
@@ -1023,6 +1087,10 @@ impl<'clipboard> Set<'clipboard> {
 				}
 				ClipboardData::Html(html) => {
 					Self::html_without_alt_(html.clone().into())?;
+				}
+				// The RGBA image of the same batch already provides CF_DIBV5.
+				ClipboardData::Image(ImageData::Png(png)) if has_rgba => {
+					image_data::add_png_file(png)?;
 				}
 				ClipboardData::Image(image) => {
 					Self::image_(image.clone())?;
@@ -1286,5 +1354,47 @@ mod tests {
 		assert_eq!(image.width, 2);
 		assert_eq!(image.height, 1);
 		assert_eq!(image.bytes.as_ref(), &[255, 0, 0, 0, 0, 255, 0, 0]);
+	}
+
+	#[test]
+	fn png_uses_the_formats_windows_apps_read() {
+		use image::ImageEncoder;
+
+		let rgba = vec![255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255];
+		let mut png = Vec::new();
+		image::codecs::png::PngEncoder::new(&mut png)
+			.write_image(&rgba, 2, 2, image::ExtendedColorType::Rgba8)
+			.unwrap();
+		let native_png = clipboard_win::register_format("PNG").unwrap().get();
+		let mut clipboard = crate::Clipboard::new().unwrap();
+
+		// A PNG-only image, as RustDesk's "copy screenshot" sets it, must reach apps that read the
+		// native "PNG" name or only paste bitmaps.
+		clipboard
+			.set_formats(&[crate::ClipboardData::Image(ImageData::png(png.clone().into()))])
+			.unwrap();
+		assert!(clipboard_win::is_format_avail(native_png));
+		assert!(clipboard_win::is_format_avail(clipboard_win::formats::CF_DIB));
+		let got = clipboard.get_formats(&[crate::ClipboardFormat::ImageRgba]).unwrap();
+		let [crate::ClipboardData::Image(ImageData::Rgba(image))] = got.as_slice() else {
+			panic!("expected an RGBA image, got {got:?}");
+		};
+		assert_eq!((image.width, image.height), (2, 2));
+		assert_eq!(image.bytes.as_ref(), rgba.as_slice());
+
+		// A PNG that another app put only under the native name is read.
+		{
+			let _open = clipboard_win::Clipboard::new_attempts(10).unwrap();
+			clipboard_win::raw::empty().unwrap();
+			clipboard_win::raw::set_without_clear(native_png, &png).unwrap();
+		}
+		let got = clipboard.get_formats(&[crate::ClipboardFormat::ImagePng]).unwrap();
+		assert!(
+			matches!(
+				got.as_slice(),
+				[crate::ClipboardData::Image(ImageData::Png(bytes))] if bytes.as_ref() == png.as_slice()
+			),
+			"expected the native PNG, got {got:?}"
+		);
 	}
 }
