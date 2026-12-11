@@ -55,7 +55,10 @@ fn map_error_code(msg: &str, error_code: clipboard_win::ErrorCode) -> Error {
 mod image_data {
 	use super::*;
 	use crate::common::ScopeGuard;
-	use image::{codecs::png::PngEncoder, ExtendedColorType, ImageEncoder};
+	use image::{
+		codecs::png::{PngDecoder, PngEncoder},
+		ExtendedColorType, ImageDecoder, ImageEncoder,
+	};
 	use std::{convert::TryInto, ffi::c_void, io, mem::size_of, ptr::copy_nonoverlapping};
 	use windows_sys::Win32::{
 		Foundation::HGLOBAL,
@@ -179,7 +182,26 @@ mod image_data {
 	/// Adds CF_DIBV5 decoded from `buf`, so apps that only paste bitmaps get the image too.
 	/// Windows synthesizes CF_DIB and CF_BITMAP from it.
 	pub(super) fn add_cf_dibv5_from_png(buf: &[u8]) -> Result<(), Error> {
-		let image = image::load_from_memory_with_format(buf, image::ImageFormat::Png)
+		// The PNG may come from a peer, and a few KB can declare a huge image. Bound decoding the
+		// way RustDesk bounds a peer's RGBA data. The width limit is checked on the header,
+		// before the decoder sizes its row buffers from it.
+		const MAX_BYTES: u64 = 256 * 1024 * 1024;
+		let mut limits = image::io::Limits::default();
+		limits.max_alloc = Some(MAX_BYTES);
+		limits.max_image_width = Some(32 * 1024);
+		let decoder = PngDecoder::with_limits(io::Cursor::new(buf), limits)
+			.map_err(|e| into_unknown("failed to read png", e))?;
+		let (width, height) = decoder.dimensions();
+		if width == 0
+			|| height == 0
+			|| decoder.total_bytes() > MAX_BYTES
+			|| u64::from(width) * u64::from(height) > MAX_BYTES / 4
+		{
+			return Err(Error::unknown(format!(
+				"png of {width}x{height} is not added as CF_DIBV5"
+			)));
+		}
+		let image = image::DynamicImage::from_decoder(decoder)
 			.map_err(|e| into_unknown("failed to decode png", e))?
 			.into_rgba8();
 		let (width, height) = image.dimensions();
