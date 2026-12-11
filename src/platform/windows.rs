@@ -139,7 +139,7 @@ mod image_data {
 
 			copy_nonoverlapping::<u8>((&header) as *const _ as *const u8, data_ptr, header_size);
 
-			let pixels_dst = (data_ptr as usize + header_size) as *mut u8;
+			let pixels_dst = data_ptr.add(header_size);
 			let dst_slice = std::slice::from_raw_parts_mut(pixels_dst, pixel_bytes);
 			let src = image.bytes.as_ref();
 			let src_row_len = image.width * 4;
@@ -283,6 +283,9 @@ mod image_data {
 	}
 
 	fn add_png_file_format(format_name: &str, buf: &[u8]) -> Result<(), Error> {
+		if buf.is_empty() {
+			return Err(Error::ConversionFailure);
+		}
 		let format_id = register_format_(format_name)?;
 
 		let data_size = buf.len();
@@ -319,6 +322,8 @@ mod image_data {
 		png: Option<&[u8]>,
 		rgba: Option<&ImageRgba>,
 	) -> Result<(), Error> {
+		// Write PNG formats before DIB formats because some Windows apps pick the first
+		// matching clipboard format and PNG preserves full alpha cleanly.
 		match (png, rgba) {
 			(Some(png_bytes), Some(rgba_img)) => {
 				add_png_formats(png_bytes)?;
@@ -366,6 +371,44 @@ mod image_data {
 		}
 	}
 
+	fn validate_dib_pixel_buffer(
+		total_len: usize,
+		pixel_data_start: usize,
+		width: i32,
+		height_abs: u32,
+		bit_count: u16,
+		compression: u32,
+	) -> Result<(), Error> {
+		const BI_JPEG: u32 = 4;
+		const BI_PNG: u32 = 5;
+		if compression == BI_JPEG || compression == BI_PNG {
+			return Err(Error::unknown("Unsupported compressed DIB format (BI_JPEG/BI_PNG)"));
+		}
+		if pixel_data_start > total_len {
+			return Err(Error::unknown("DIB pixel data offset exceeds buffer length"));
+		}
+		if compression == BI_RGB as u32 || compression == BI_BITFIELDS as u32 {
+			if bit_count == 0 {
+				return Err(Error::unknown("Invalid DIB bit count"));
+			}
+			let row_bits = (width as usize)
+				.checked_mul(usize::from(bit_count))
+				.and_then(|bits| bits.checked_add(31))
+				.ok_or_else(|| Error::unknown("DIB stride overflow"))?;
+			let stride = (row_bits / 32)
+				.checked_mul(4)
+				.ok_or_else(|| Error::unknown("DIB stride overflow"))?;
+			let required = stride
+				.checked_mul(height_abs as usize)
+				.and_then(|bytes| pixel_data_start.checked_add(bytes))
+				.ok_or_else(|| Error::unknown("DIB pixel buffer size overflow"))?;
+			if total_len < required {
+				return Err(Error::unknown("DIB buffer is smaller than declared pixel dimensions"));
+			}
+		}
+		Ok(())
+	}
+
 	pub(super) fn read_cf_dibv5(dibv5: &[u8]) -> Result<ImageData<'static>, Error> {
 		// The DIBV5 format is a BITMAPV5HEADER followed by the pixel data according to
 		// https://docs.microsoft.com/en-us/windows/win32/dataxchg/standard-clipboard-formats
@@ -374,12 +417,12 @@ mod image_data {
 		const PROFILE_EMBEDDED: u32 = 0x4D42_4544;
 		const PROFILE_LINKED: u32 = 0x4C49_4E4B;
 
-		// so first let's get a pointer to the header
+		// so first let's read the header safely without assuming buffer alignment
 		let header_size = size_of::<BITMAPV5HEADER>();
 		if dibv5.len() < header_size {
 			return Err(Error::unknown("When reading the DIBV5 data, it contained fewer bytes than the BITMAPV5HEADER size. This is invalid."));
 		}
-		let header = unsafe { &*(dibv5.as_ptr() as *const BITMAPV5HEADER) };
+		let header = unsafe { std::ptr::read_unaligned(dibv5.as_ptr() as *const BITMAPV5HEADER) };
 
 		let has_profile =
 			header.bV5CSType == PROFILE_LINKED || header.bV5CSType == PROFILE_EMBEDDED;
@@ -391,15 +434,20 @@ mod image_data {
 		} else {
 			header_size
 		};
-		if pixel_data_start > dibv5.len() {
-			return Err(Error::unknown("DIBV5 pixel data offset exceeds buffer length"));
-		}
 
 		let w = header.bV5Width;
 		let h_abs = header.bV5Height.unsigned_abs();
 		if w <= 0 || h_abs == 0 || h_abs > i32::MAX as u32 {
 			return Err(Error::unknown("Invalid DIBV5 image dimensions"));
 		}
+		validate_dib_pixel_buffer(
+			dibv5.len(),
+			pixel_data_start,
+			w,
+			h_abs,
+			header.bV5BitCount,
+			header.bV5Compression as u32,
+		)?;
 		let h = h_abs as i32;
 		let result_size = (w as usize)
 			.checked_mul(h as usize)
@@ -412,7 +460,7 @@ mod image_data {
 			let _release_dc = ScopeGuard::new(|| {
 				ReleaseDC(0, hdc);
 			});
-			let hbitmap = create_bitmap_from_dib(hdc, header as *const _ as _, image_bytes)?;
+			let hbitmap = create_bitmap_from_dib(hdc, dibv5.as_ptr() as _, image_bytes)?;
 			let _delete_bitmap = ScopeGuard::new(|| {
 				DeleteObject(hbitmap);
 			});
@@ -444,14 +492,13 @@ mod image_data {
 				&mut output_header as _,
 			)?;
 			let read_len = lines as usize * w as usize * 4;
-			assert!(
-				read_len <= result_bytes.capacity(),
-				"Segmentation fault. Read more bytes than allocated to pixel buffer",
-			);
+			if read_len > result_bytes.capacity() {
+				return Err(Error::unknown("Read more bytes than allocated to pixel buffer"));
+			}
 			result_bytes.set_len(read_len);
 
 			let mut result_bytes = win_to_rgba(&mut result_bytes);
-			repair_missing_alpha(&mut result_bytes, dibv5_alpha_format(header));
+			repair_missing_alpha(&mut result_bytes, dibv5_alpha_format(&header));
 
 			let result = ImageData::rgba(w as _, h as _, Cow::Owned(result_bytes));
 			Ok(result)
@@ -493,15 +540,20 @@ mod image_data {
 		let pixel_data_start = header_size
 			.checked_add(color_table_bytes)
 			.ok_or_else(|| Error::unknown("CF_DIB pixel data offset overflow"))?;
-		if pixel_data_start > dib.len() {
-			return Err(Error::unknown("CF_DIB pixel data offset exceeds buffer length"));
-		}
 
 		let w = header.biWidth;
 		let h_abs = header.biHeight.unsigned_abs();
 		if w <= 0 || h_abs == 0 || h_abs > i32::MAX as u32 {
 			return Err(Error::unknown("Invalid CF_DIB image dimensions"));
 		}
+		validate_dib_pixel_buffer(
+			dib.len(),
+			pixel_data_start,
+			w,
+			h_abs,
+			header.biBitCount,
+			header.biCompression,
+		)?;
 		let h = h_abs as i32;
 		let result_size = (w as usize)
 			.checked_mul(h as usize)
@@ -545,14 +597,18 @@ mod image_data {
 				&mut output_header as _,
 			)?;
 			let read_len = lines as usize * w as usize * 4;
-			assert!(
-				read_len <= result_bytes.capacity(),
-				"Segmentation fault. Read more bytes than allocated to pixel buffer",
-			);
+			if read_len > result_bytes.capacity() {
+				return Err(Error::unknown("Read more bytes than allocated to pixel buffer"));
+			}
 			result_bytes.set_len(read_len);
 
 			let mut result_bytes = win_to_rgba(&mut result_bytes);
-			set_alpha_opaque(&mut result_bytes);
+			if header.biBitCount < 32 {
+				set_alpha_opaque(&mut result_bytes);
+			} else {
+				// Preserve real alpha on 32-bit CF_DIB while repairing all-zero-alpha screenshots.
+				repair_missing_alpha_if_opaque_rgb(&mut result_bytes);
+			}
 
 			Ok(ImageData::rgba(w as _, h as _, Cow::Owned(result_bytes)))
 		}
@@ -1800,5 +1856,18 @@ mod tests {
 		assert_eq!(image.width, 2);
 		assert_eq!(image.height, 1);
 		assert_eq!(image.bytes.as_ref(), &[255, 0, 0, 255, 0, 255, 0, 255]);
+
+		// Truncated pixel buffer must be rejected before GDI reads past the slice.
+		assert!(super::image_data::read_cf_dib(&dib[..dib.len() - 1]).is_err());
+
+		// Real alpha on 32-bit CF_DIB must be preserved.
+		let alpha_pixels: [u8; 8] = [0, 0, 255, 128, 0, 255, 0, 255];
+		let mut alpha_dib = Vec::with_capacity(header_bytes.len() + alpha_pixels.len());
+		alpha_dib.extend_from_slice(header_bytes);
+		alpha_dib.extend_from_slice(&alpha_pixels);
+		let ImageData::Rgba(alpha_img) = super::image_data::read_cf_dib(&alpha_dib).unwrap() else {
+			panic!("expected RGBA image");
+		};
+		assert_eq!(alpha_img.bytes.as_ref(), &[255, 0, 0, 128, 0, 255, 0, 255]);
 	}
 }
