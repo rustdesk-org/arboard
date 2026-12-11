@@ -19,6 +19,7 @@ use windows_sys::Win32::Foundation::{
 };
 
 const CFSTR_MIME_RICHTEXT: &str = "text/richtext";
+const CFSTR_WIN_PNG: &str = "PNG";
 const CFSTR_MIME_PNG: &str = "image/png";
 const CFSTR_MIME_SVG_XML: &str = "image/svg+xml";
 
@@ -59,14 +60,14 @@ mod image_data {
 	use windows_sys::Win32::{
 		Foundation::HGLOBAL,
 		Graphics::Gdi::{
-			CreateDIBitmap, DeleteObject, GetDC, GetDIBits, BITMAPINFO, BITMAPINFOHEADER,
-			BITMAPV5HEADER, BI_BITFIELDS, BI_RGB, CBM_INIT, DIB_RGB_COLORS, HBITMAP, HDC,
-			LCS_GM_IMAGES, RGBQUAD,
+			CreateDIBitmap, DeleteObject, GetDC, GetDIBits, ReleaseDC, BITMAPINFO,
+			BITMAPINFOHEADER, BITMAPV5HEADER, BI_BITFIELDS, BI_RGB, CBM_INIT, DIB_RGB_COLORS,
+			HBITMAP, HDC, LCS_GM_IMAGES, RGBQUAD,
 		},
 		System::{
 			DataExchange::SetClipboardData,
-			Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GHND},
-			Ole::CF_DIBV5,
+			Memory::{GlobalAlloc, GlobalFree, GlobalLock, GlobalUnlock, GHND},
+			Ole::{CF_DIB, CF_DIBV5},
 		},
 	};
 
@@ -82,21 +83,116 @@ mod image_data {
 		}
 	}
 
-	pub(super) fn add_cf_dibv5(image: ImageRgba) -> Result<(), Error> {
+	fn validate_rgba_dimensions(image: &ImageRgba) -> Result<(i32, i32, usize), Error> {
+		if image.width == 0 || image.height == 0 {
+			return Err(Error::ConversionFailure);
+		}
+		let width = i32::try_from(image.width).map_err(|_| Error::ConversionFailure)?;
+		let height = i32::try_from(image.height).map_err(|_| Error::ConversionFailure)?;
+		let expected_len = image
+			.width
+			.checked_mul(image.height)
+			.and_then(|n| n.checked_mul(4))
+			.ok_or(Error::ConversionFailure)?;
+		if image.bytes.len() != expected_len {
+			return Err(Error::ConversionFailure);
+		}
+		Ok((width, height, expected_len))
+	}
+
+	pub(super) fn add_cf_dib(image: &ImageRgba) -> Result<(), Error> {
+		let (width, height, _) = validate_rgba_dimensions(image)?;
+		let row_bytes = image.width.checked_mul(3).ok_or(Error::ConversionFailure)?;
+		let stride = row_bytes
+			.checked_add(3)
+			.map(|n| n & !3)
+			.ok_or(Error::ConversionFailure)?;
+		let pixel_bytes = stride.checked_mul(image.height).ok_or(Error::ConversionFailure)?;
+		let size_image = u32::try_from(pixel_bytes).map_err(|_| Error::ConversionFailure)?;
+		let header_size = size_of::<BITMAPINFOHEADER>();
+		let data_size = header_size.checked_add(pixel_bytes).ok_or(Error::ConversionFailure)?;
+
+		let header = BITMAPINFOHEADER {
+			biSize: header_size as u32,
+			biWidth: width,
+			biHeight: height,
+			biPlanes: 1,
+			biBitCount: 24,
+			biCompression: BI_RGB as u32,
+			biSizeImage: size_image,
+			biXPelsPerMeter: 0,
+			biYPelsPerMeter: 0,
+			biClrUsed: 0,
+			biClrImportant: 0,
+		};
+
+		let hdata = unsafe { global_alloc(data_size)? };
+		unsafe {
+			let data_ptr = match global_lock(hdata) {
+				Ok(ptr) => ptr,
+				Err(err) => {
+					GlobalFree(hdata);
+					return Err(err);
+				}
+			};
+			let _unlock = ScopeGuard::new(|| global_unlock_checked(hdata));
+
+			copy_nonoverlapping::<u8>((&header) as *const _ as *const u8, data_ptr, header_size);
+
+			let pixels_dst = (data_ptr as usize + header_size) as *mut u8;
+			let dst_slice = std::slice::from_raw_parts_mut(pixels_dst, pixel_bytes);
+			let src = image.bytes.as_ref();
+			let src_row_len = image.width * 4;
+
+			for dst_y in 0..image.height {
+				let src_y = image.height - 1 - dst_y;
+				let src_row = &src[src_y * src_row_len..(src_y + 1) * src_row_len];
+				let dst_row = &mut dst_slice[dst_y * stride..dst_y * stride + row_bytes];
+
+				for (px, dst_px) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(3)) {
+					let [r, g, b, a] = [px[0], px[1], px[2], px[3]];
+					if a == 255 {
+						dst_px[0] = b;
+						dst_px[1] = g;
+						dst_px[2] = r;
+					} else {
+						// Composite onto white for 24-bit BI_RGB so transparent regions do not paste black.
+						let alpha = u16::from(a);
+						let inv_alpha = 255 - alpha;
+						dst_px[0] = ((u16::from(b) * alpha + 255 * inv_alpha + 127) / 255) as u8;
+						dst_px[1] = ((u16::from(g) * alpha + 255 * inv_alpha + 127) / 255) as u8;
+						dst_px[2] = ((u16::from(r) * alpha + 255 * inv_alpha + 127) / 255) as u8;
+					}
+				}
+			}
+		}
+
+		if unsafe { SetClipboardData(CF_DIB as u32, hdata as _) } == 0 {
+			unsafe { GlobalFree(hdata) };
+			Err(last_error("SetClipboardData failed with error"))
+		} else {
+			Ok(())
+		}
+	}
+
+	pub(super) fn add_cf_dibv5(image: &ImageRgba) -> Result<(), Error> {
 		// This constant is missing in windows-rs
 		// https://github.com/microsoft/windows-rs/issues/2711
 		#[allow(non_upper_case_globals)]
 		const LCS_sRGB: u32 = 0x7352_4742;
 
+		let (width, height, byte_len) = validate_rgba_dimensions(image)?;
+		let size_image = u32::try_from(byte_len).map_err(|_| Error::ConversionFailure)?;
+
 		let header_size = size_of::<BITMAPV5HEADER>();
 		let header = BITMAPV5HEADER {
 			bV5Size: header_size as u32,
-			bV5Width: image.width as i32,
-			bV5Height: image.height as i32,
+			bV5Width: width,
+			bV5Height: height,
 			bV5Planes: 1,
 			bV5BitCount: 32,
 			bV5Compression: BI_BITFIELDS,
-			bV5SizeImage: (4 * image.width * image.height) as u32,
+			bV5SizeImage: size_image,
 			bV5XPelsPerMeter: 0,
 			bV5YPelsPerMeter: 0,
 			bV5ClrUsed: 0,
@@ -123,10 +219,16 @@ mod image_data {
 		// that has a negative height in its header.
 		let image = flip_v(image);
 
-		let data_size = header_size + image.bytes.len();
+		let data_size = header_size.checked_add(image.bytes.len()).ok_or(Error::ConversionFailure)?;
 		let hdata = unsafe { global_alloc(data_size)? };
 		unsafe {
-			let data_ptr = global_lock(hdata)?;
+			let data_ptr = match global_lock(hdata) {
+				Ok(ptr) => ptr,
+				Err(err) => {
+					GlobalFree(hdata);
+					return Err(err);
+				}
+			};
 			let _unlock = ScopeGuard::new(|| global_unlock_checked(hdata));
 
 			copy_nonoverlapping::<u8>((&header) as *const _ as *const u8, data_ptr, header_size);
@@ -140,22 +242,21 @@ mod image_data {
 			// If the non-allocating version of the function failed, we need to assign the new bytes to
 			// the global allocation.
 			if let Cow::Owned(new_pixels) = rgba_to_win(dst_pixels_slice) {
-				// SAFETY: `data_ptr` is valid to write to and has no outstanding mutable borrows, and
+				// SAFETY: `pixels_dst` is valid to write to and has no outstanding mutable borrows, and
 				// `new_pixels` will be the same length as the original bytes.
-				copy_nonoverlapping::<u8>(new_pixels.as_ptr(), data_ptr, new_pixels.len())
+				copy_nonoverlapping::<u8>(new_pixels.as_ptr(), pixels_dst, new_pixels.len())
 			}
 		}
 
 		if unsafe { SetClipboardData(CF_DIBV5 as u32, hdata as _) } == 0 {
-			unsafe { DeleteObject(hdata as _) };
+			unsafe { GlobalFree(hdata) };
 			Err(last_error("SetClipboardData failed with error"))
 		} else {
 			Ok(())
 		}
 	}
 
-	pub(super) fn add_png_file_from_rgba(image: &ImageRgba) -> Result<(), Error> {
-		// Try encoding the image as PNG.
+	fn encode_rgba_to_png(image: &ImageRgba) -> Result<Vec<u8>, Error> {
 		let mut buf = Vec::new();
 		let encoder = PngEncoder::new(&mut buf);
 		encoder
@@ -166,27 +267,84 @@ mod image_data {
 				ExtendedColorType::Rgba8,
 			)
 			.map_err(|e| into_unknown("failed to write png from rgba", e))?;
-		add_png_file(&buf)
+		Ok(buf)
 	}
 
-	pub(super) fn add_png_file(buf: &[u8]) -> Result<(), Error> {
-		// Register PNG format.
-		let format_id = register_format_(CFSTR_MIME_PNG)?;
+	fn decode_png_to_rgba(buf: &[u8]) -> Result<ImageRgba<'static>, Error> {
+		let img = image::load_from_memory_with_format(buf, image::ImageFormat::Png)
+			.map_err(|e| into_unknown("failed to decode png to rgba", e))?
+			.into_rgba8();
+		let (width, height) = img.dimensions();
+		Ok(ImageRgba {
+			width: width as usize,
+			height: height as usize,
+			bytes: Cow::Owned(img.into_raw()),
+		})
+	}
+
+	fn add_png_file_format(format_name: &str, buf: &[u8]) -> Result<(), Error> {
+		let format_id = register_format_(format_name)?;
 
 		let data_size = buf.len();
 		let hdata = unsafe { global_alloc(data_size)? };
 
 		unsafe {
-			let pixels_dst = global_lock(hdata)?;
+			let pixels_dst = match global_lock(hdata) {
+				Ok(ptr) => ptr,
+				Err(err) => {
+					GlobalFree(hdata);
+					return Err(err);
+				}
+			};
 			copy_nonoverlapping::<u8>(buf.as_ptr(), pixels_dst, data_size);
 			global_unlock_checked(hdata);
 		}
 
 		if unsafe { SetClipboardData(format_id, hdata as _) } == 0 {
-			unsafe { DeleteObject(hdata as _) };
+			unsafe { GlobalFree(hdata) };
 			Err(last_error("SetClipboardData failed with error"))
 		} else {
 			Ok(())
+		}
+	}
+
+	pub(super) fn add_png_formats(buf: &[u8]) -> Result<(), Error> {
+		// Windows apps (WeChat 4.0+, Qt, Office, Chromium) query the native "PNG" format name.
+		// Keep "image/png" alongside it for peers expecting the MIME name.
+		add_png_file_format(CFSTR_WIN_PNG, buf)?;
+		add_png_file_format(CFSTR_MIME_PNG, buf)
+	}
+
+	pub(super) fn write_bitmap_formats(
+		png: Option<&[u8]>,
+		rgba: Option<&ImageRgba>,
+	) -> Result<(), Error> {
+		match (png, rgba) {
+			(Some(png_bytes), Some(rgba_img)) => {
+				add_png_formats(png_bytes)?;
+				add_cf_dib(rgba_img)?;
+				add_cf_dibv5(rgba_img)
+			}
+			(None, Some(rgba_img)) => {
+				let png_bytes = encode_rgba_to_png(rgba_img)?;
+				add_png_formats(&png_bytes)?;
+				add_cf_dib(rgba_img)?;
+				add_cf_dibv5(rgba_img)
+			}
+			(Some(png_bytes), None) => {
+				add_png_formats(png_bytes)?;
+				match decode_png_to_rgba(png_bytes) {
+					Ok(rgba_img) => {
+						add_cf_dib(&rgba_img)?;
+						add_cf_dibv5(&rgba_img)
+					}
+					Err(e) => {
+						log::debug!("Skipping DIB synthesis for undecodable PNG payload: {}", e);
+						Ok(())
+					}
+				}
+			}
+			(None, None) => Ok(()),
 		}
 	}
 
@@ -227,19 +385,37 @@ mod image_data {
 			header.bV5CSType == PROFILE_LINKED || header.bV5CSType == PROFILE_EMBEDDED;
 
 		let pixel_data_start = if has_profile {
-			header.bV5ProfileData as isize + header.bV5ProfileSize as isize
+			(header.bV5ProfileData as usize)
+				.checked_add(header.bV5ProfileSize as usize)
+				.ok_or_else(|| Error::unknown("DIBV5 profile offset overflow"))?
 		} else {
-			header_size as isize
+			header_size
 		};
+		if pixel_data_start > dibv5.len() {
+			return Err(Error::unknown("DIBV5 pixel data offset exceeds buffer length"));
+		}
+
+		let w = header.bV5Width;
+		let h_abs = header.bV5Height.unsigned_abs();
+		if w <= 0 || h_abs == 0 || h_abs > i32::MAX as u32 {
+			return Err(Error::unknown("Invalid DIBV5 image dimensions"));
+		}
+		let h = h_abs as i32;
+		let result_size = (w as usize)
+			.checked_mul(h as usize)
+			.and_then(|n| n.checked_mul(4))
+			.ok_or_else(|| Error::unknown("DIBV5 image dimensions overflow"))?;
 
 		unsafe {
-			let image_bytes = dibv5.as_ptr().offset(pixel_data_start) as *const _;
+			let image_bytes = dibv5.as_ptr().add(pixel_data_start) as *const _;
 			let hdc = get_screen_device_context()?;
-			let hbitmap = create_bitmap_from_dib(hdc, header as _, image_bytes)?;
-			// Now extract the pixels in a desired format
-			let w = header.bV5Width;
-			let h = header.bV5Height.abs();
-			let result_size = w as usize * h as usize * 4;
+			let _release_dc = ScopeGuard::new(|| {
+				ReleaseDC(0, hdc);
+			});
+			let hbitmap = create_bitmap_from_dib(hdc, header as *const _ as _, image_bytes)?;
+			let _delete_bitmap = ScopeGuard::new(|| {
+				DeleteObject(hbitmap);
+			});
 
 			let mut result_bytes = Vec::<u8>::with_capacity(result_size);
 
@@ -279,6 +455,106 @@ mod image_data {
 
 			let result = ImageData::rgba(w as _, h as _, Cow::Owned(result_bytes));
 			Ok(result)
+		}
+	}
+
+	pub(super) fn read_cf_dib(dib: &[u8]) -> Result<ImageData<'static>, Error> {
+		let min_header_size = size_of::<BITMAPINFOHEADER>();
+		if dib.len() < min_header_size {
+			return Err(Error::unknown(
+				"When reading the DIB data, it contained fewer bytes than the BITMAPINFOHEADER size.",
+			));
+		}
+		let header = unsafe { std::ptr::read_unaligned(dib.as_ptr() as *const BITMAPINFOHEADER) };
+		let header_size = header.biSize as usize;
+		if header_size < min_header_size || header_size > dib.len() {
+			return Err(Error::unknown("Invalid BITMAPINFOHEADER biSize in CF_DIB data"));
+		}
+
+		let color_table_bytes = if header.biBitCount <= 8 {
+			let colors = if header.biClrUsed != 0 {
+				header.biClrUsed as usize
+			} else {
+				1usize << header.biBitCount
+			};
+			colors
+				.checked_mul(size_of::<RGBQUAD>())
+				.ok_or_else(|| Error::unknown("CF_DIB color table size overflow"))?
+		} else if header.biCompression == BI_BITFIELDS as u32 && header_size == min_header_size {
+			3 * size_of::<u32>()
+		} else if header.biClrUsed != 0 {
+			(header.biClrUsed as usize)
+				.checked_mul(size_of::<RGBQUAD>())
+				.ok_or_else(|| Error::unknown("CF_DIB color table size overflow"))?
+		} else {
+			0
+		};
+
+		let pixel_data_start = header_size
+			.checked_add(color_table_bytes)
+			.ok_or_else(|| Error::unknown("CF_DIB pixel data offset overflow"))?;
+		if pixel_data_start > dib.len() {
+			return Err(Error::unknown("CF_DIB pixel data offset exceeds buffer length"));
+		}
+
+		let w = header.biWidth;
+		let h_abs = header.biHeight.unsigned_abs();
+		if w <= 0 || h_abs == 0 || h_abs > i32::MAX as u32 {
+			return Err(Error::unknown("Invalid CF_DIB image dimensions"));
+		}
+		let h = h_abs as i32;
+		let result_size = (w as usize)
+			.checked_mul(h as usize)
+			.and_then(|n| n.checked_mul(4))
+			.ok_or_else(|| Error::unknown("CF_DIB image dimensions overflow"))?;
+
+		unsafe {
+			let image_bytes = dib.as_ptr().add(pixel_data_start) as *const _;
+			let hdc = get_screen_device_context()?;
+			let _release_dc = ScopeGuard::new(|| {
+				ReleaseDC(0, hdc);
+			});
+			let hbitmap = create_bitmap_from_dib(hdc, dib.as_ptr() as _, image_bytes)?;
+			let _delete_bitmap = ScopeGuard::new(|| {
+				DeleteObject(hbitmap);
+			});
+
+			let mut result_bytes = Vec::<u8>::with_capacity(result_size);
+			let mut output_header = BITMAPINFO {
+				bmiColors: [RGBQUAD { rgbRed: 0, rgbGreen: 0, rgbBlue: 0, rgbReserved: 0 }],
+				bmiHeader: BITMAPINFOHEADER {
+					biSize: min_header_size as u32,
+					biWidth: w,
+					biHeight: -h,
+					biBitCount: 32,
+					biPlanes: 1,
+					biCompression: BI_RGB as u32,
+					biSizeImage: 0,
+					biXPelsPerMeter: 0,
+					biYPelsPerMeter: 0,
+					biClrUsed: 0,
+					biClrImportant: 0,
+				},
+			};
+
+			let lines = convert_bitmap_to_rgb(
+				hdc,
+				hbitmap,
+				h as _,
+				result_bytes.as_mut_ptr() as _,
+				&mut output_header as _,
+			)?;
+			let read_len = lines as usize * w as usize * 4;
+			assert!(
+				read_len <= result_bytes.capacity(),
+				"Segmentation fault. Read more bytes than allocated to pixel buffer",
+			);
+			result_bytes.set_len(read_len);
+
+			let mut result_bytes = win_to_rgba(&mut result_bytes);
+			set_alpha_opaque(&mut result_bytes);
+
+			Ok(ImageData::rgba(w as _, h as _, Cow::Owned(result_bytes)))
 		}
 	}
 
@@ -364,20 +640,20 @@ mod image_data {
 
 	unsafe fn create_bitmap_from_dib(
 		hdc: HDC,
-		header: *const BITMAPV5HEADER,
+		header: *const BITMAPINFOHEADER,
 		image_bytes: *const c_void,
 	) -> Result<HBITMAP, Error> {
 		let hbitmap = CreateDIBitmap(
 			hdc,
-			header as _,
+			header,
 			CBM_INIT as u32,
 			image_bytes,
-			header as _,
+			header as *const BITMAPINFO,
 			DIB_RGB_COLORS,
 		);
 		if hbitmap == 0 {
 			Err(Error::unknown(
-				"Failed to create the HBITMAP while reading DIBV5. CreateDIBitmap returned null",
+				"Failed to create the HBITMAP while reading DIB. CreateDIBitmap returned null",
 			))
 		} else {
 			Ok(hbitmap)
@@ -436,11 +712,11 @@ mod image_data {
 	}
 
 	/// Vertically flips the image pixels in memory
-	fn flip_v(image: ImageRgba) -> ImageRgba<'static> {
+	fn flip_v(image: &ImageRgba) -> ImageRgba<'static> {
 		let w = image.width;
 		let h = image.height;
 
-		let mut bytes = image.bytes.into_owned();
+		let mut bytes = image.bytes.as_ref().to_vec();
 
 		let rowsize = w * 4; // each pixel is 4 bytes
 		let mut tmp_a = vec![0; rowsize];
@@ -703,6 +979,29 @@ impl<'clipboard> Get<'clipboard> {
 	fn image_dibv5() -> Result<ImageData<'static>, Error> {
 		const FORMAT: u32 = clipboard_win::formats::CF_DIBV5;
 
+		if clipboard_win::is_format_avail(FORMAT) {
+			let mut data = Vec::new();
+			match clipboard_win::raw::get_vec(FORMAT, &mut data)
+				.map_err(|e| map_error_code("failed to read clipboard image data", e))
+				.and_then(|_| image_data::read_cf_dibv5(&data))
+			{
+				Ok(img) => return Ok(img),
+				Err(Error::ClipboardOccupied) => return Err(Error::ClipboardOccupied),
+				Err(dibv5_err) => {
+					if let Ok(img) = Self::image_dib() {
+						return Ok(img);
+					}
+					return Err(dibv5_err);
+				}
+			}
+		}
+
+		Self::image_dib()
+	}
+
+	fn image_dib() -> Result<ImageData<'static>, Error> {
+		const FORMAT: u32 = clipboard_win::formats::CF_DIB;
+
 		if !clipboard_win::is_format_avail(FORMAT) {
 			return Err(Error::ContentNotAvailable);
 		}
@@ -712,11 +1011,11 @@ impl<'clipboard> Get<'clipboard> {
 		clipboard_win::raw::get_vec(FORMAT, &mut data)
 			.map_err(|e| map_error_code("failed to read clipboard image data", e))?;
 
-		image_data::read_cf_dibv5(&data)
+		image_data::read_cf_dib(&data)
 	}
 
-	fn image_png() -> Result<ImageData<'static>, Error> {
-		let format = register_format_(CFSTR_MIME_PNG)?;
+	fn image_png_format(format_name: &str) -> Result<ImageData<'static>, Error> {
+		let format = register_format_(format_name)?;
 		if !clipboard_win::is_format_avail(format) {
 			return Err(Error::ContentNotAvailable);
 		}
@@ -725,6 +1024,13 @@ impl<'clipboard> Get<'clipboard> {
 		clipboard_win::raw::get_vec(format, &mut data)
 			.map_err(|e| map_error_code("failed to read clipboard image data", e))?;
 		Ok(ImageData::png(data.into()))
+	}
+
+	fn image_png() -> Result<ImageData<'static>, Error> {
+		match Self::image_png_format(CFSTR_WIN_PNG) {
+			Err(Error::ContentNotAvailable) => Self::image_png_format(CFSTR_MIME_PNG),
+			result => result,
+		}
 	}
 
 	fn image_svg() -> Result<ImageData<'static>, Error> {
@@ -962,18 +1268,10 @@ impl<'clipboard> Set<'clipboard> {
 
 	fn image_(image: ImageData) -> Result<(), Error> {
 		match image {
-			ImageData::Rgba(image) => Self::image_rgba(image),
-			ImageData::Png(png) => image_data::add_png_file(&png),
+			ImageData::Rgba(image) => image_data::write_bitmap_formats(None, Some(&image)),
+			ImageData::Png(png) => image_data::write_bitmap_formats(Some(&png), None),
 			ImageData::Svg(svg) => Self::image_svg(svg),
 		}
-	}
-
-	#[inline]
-	fn image_rgba(image: ImageRgba) -> Result<(), Error> {
-		// XXX: The ordering of these functions is important, as some programs will grab the
-		// first format available. PNGs tend to have better compatibility on Windows, so it is set first.
-		image_data::add_png_file_from_rgba(&image)?;
-		image_data::add_cf_dibv5(image)
 	}
 
 	#[inline]
@@ -1013,6 +1311,19 @@ impl<'clipboard> Set<'clipboard> {
 			return Err(map_error_code("Failed to empty the clipboard", e));
 		};
 
+		let mut png_bytes: Option<&[u8]> = None;
+		let mut rgba_img: Option<&ImageRgba> = None;
+		for item in data.iter() {
+			if let ClipboardData::Image(image) = item {
+				match image {
+					ImageData::Png(png) if png_bytes.is_none() => png_bytes = Some(png.as_ref()),
+					ImageData::Rgba(rgba) if rgba_img.is_none() => rgba_img = Some(rgba),
+					_ => {}
+				}
+			}
+		}
+		let mut bitmap_written = false;
+
 		for item in data.iter() {
 			match item {
 				ClipboardData::Text(text) => {
@@ -1024,9 +1335,17 @@ impl<'clipboard> Set<'clipboard> {
 				ClipboardData::Html(html) => {
 					Self::html_without_alt_(html.clone().into())?;
 				}
-				ClipboardData::Image(image) => {
-					Self::image_(image.clone())?;
-				}
+				ClipboardData::Image(image) => match image {
+					ImageData::Svg(svg) => {
+						Self::image_svg(svg.clone())?;
+					}
+					ImageData::Png(_) | ImageData::Rgba(_) => {
+						if !bitmap_written {
+							image_data::write_bitmap_formats(png_bytes, rgba_img)?;
+							bitmap_written = true;
+						}
+					}
+				},
 				ClipboardData::Special((format_name, data)) => {
 					let format_name = format_name.as_str();
 					Self::special_(format_name, data)?;
@@ -1191,6 +1510,7 @@ fn wrap_html(ctn: &str) -> String {
 mod tests {
 	use super::image_data::{read_cf_dibv5, rgba_to_win, win_to_rgba};
 	use crate::common::ImageData;
+	use image::ImageEncoder;
 	use std::mem::size_of;
 	use windows_sys::Win32::Graphics::Gdi::{BITMAPV5HEADER, BI_BITFIELDS, BI_RGB, LCS_GM_IMAGES};
 
@@ -1286,5 +1606,199 @@ mod tests {
 		assert_eq!(image.width, 2);
 		assert_eq!(image.height, 1);
 		assert_eq!(image.bytes.as_ref(), &[255, 0, 0, 0, 0, 255, 0, 0]);
+	}
+
+	fn list_clipboard_formats() -> Vec<u32> {
+		let _clip = clipboard_win::Clipboard::new_attempts(10).expect("open clipboard");
+		let mut formats = Vec::new();
+		let mut fmt = 0u32;
+		loop {
+			fmt = unsafe { windows_sys::Win32::System::DataExchange::EnumClipboardFormats(fmt) };
+			if fmt == 0 {
+				break;
+			}
+			formats.push(fmt);
+		}
+		formats
+	}
+
+	fn sample_odd_width_rgba() -> crate::ImageRgba<'static> {
+		// 3x2 RGBA image (odd width to exercise 4-byte DIB row padding):
+		// Row 0: red, green, blue (opaque)
+		// Row 1: white, black, 50% red
+		crate::ImageRgba {
+			width: 3,
+			height: 2,
+			bytes: std::borrow::Cow::Owned(vec![
+				255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255,
+				255, 255, 255, 255, 0, 0, 0, 255, 255, 0, 0, 128,
+			]),
+		}
+	}
+
+	#[test]
+	fn set_image_writes_native_png_and_cf_dib_formats() {
+		let mut cb = crate::Clipboard::new().unwrap();
+		let win_png = clipboard_win::register_format("PNG").unwrap().get();
+		let mime_png = clipboard_win::register_format("image/png").unwrap().get();
+		const CF_DIB_ID: u32 = 8;
+		const CF_DIBV5_ID: u32 = 17;
+
+		// 1. From ImageData::Rgba
+		cb.set_image(ImageData::Rgba(sample_odd_width_rgba())).unwrap();
+		let formats = list_clipboard_formats();
+		assert!(formats.contains(&win_png), "missing Windows native PNG format: {formats:?}");
+		assert!(formats.contains(&mime_png), "missing image/png format: {formats:?}");
+		assert!(formats.contains(&CF_DIB_ID), "missing CF_DIB (8): {formats:?}");
+		assert!(formats.contains(&CF_DIBV5_ID), "missing CF_DIBV5 (17): {formats:?}");
+
+		// Extract PNG bytes and verify ImageData::Png also writes all 4 formats
+		let png_bytes = {
+			let _clip = clipboard_win::Clipboard::new_attempts(10).unwrap();
+			let mut buf = Vec::new();
+			clipboard_win::raw::get_vec(win_png, &mut buf).unwrap();
+			buf
+		};
+		cb.set_image(ImageData::png(png_bytes.into())).unwrap();
+		let formats = list_clipboard_formats();
+		assert!(formats.contains(&win_png), "PNG input missing Windows native PNG: {formats:?}");
+		assert!(formats.contains(&mime_png), "PNG input missing image/png: {formats:?}");
+		assert!(formats.contains(&CF_DIB_ID), "PNG input missing CF_DIB (8): {formats:?}");
+		assert!(formats.contains(&CF_DIBV5_ID), "PNG input missing CF_DIBV5 (17): {formats:?}");
+	}
+
+	#[test]
+	fn read_supports_win_png_and_cf_dib_fallback() {
+		let mut cb = crate::Clipboard::new().unwrap();
+		let win_png = clipboard_win::register_format("PNG").unwrap().get();
+		const CF_DIB_ID: u32 = 8;
+
+		// First produce valid native PNG and CF_DIB payloads via set_image
+		let sample = sample_odd_width_rgba();
+		cb.set_image(ImageData::Rgba(sample.clone())).unwrap();
+		let (png_buf, dib_buf) = {
+			let _clip = clipboard_win::Clipboard::new_attempts(10).unwrap();
+			let mut png_buf = Vec::new();
+			let mut dib_buf = Vec::new();
+			clipboard_win::raw::get_vec(win_png, &mut png_buf).unwrap();
+			clipboard_win::raw::get_vec(CF_DIB_ID, &mut dib_buf).unwrap();
+			(png_buf, dib_buf)
+		};
+
+		// Place ONLY native "PNG" on clipboard -> ImagePng must read it
+		{
+			let _clip = clipboard_win::Clipboard::new_attempts(10).unwrap();
+			clipboard_win::raw::empty().unwrap();
+			clipboard_win::raw::set_without_clear(win_png, &png_buf).unwrap();
+		}
+		let got_png = cb.get_formats(&[crate::ClipboardFormat::ImagePng]).unwrap();
+		assert!(matches!(
+			got_png.first(),
+			Some(crate::ClipboardData::Image(ImageData::Png(b))) if b.as_ref() == png_buf.as_slice()
+		));
+
+		// Place ONLY CF_DIB (8) on clipboard -> ImageRgba must decode it with opaque alpha
+		{
+			let _clip = clipboard_win::Clipboard::new_attempts(10).unwrap();
+			clipboard_win::raw::empty().unwrap();
+			clipboard_win::raw::set_without_clear(CF_DIB_ID, &dib_buf).unwrap();
+		}
+		let got_dib = cb.get_formats(&[crate::ClipboardFormat::ImageRgba]).unwrap();
+		let Some(crate::ClipboardData::Image(ImageData::Rgba(decoded))) = got_dib.first() else {
+			panic!("expected RGBA from CF_DIB fallback, got {got_dib:?}");
+		};
+		assert_eq!(decoded.width, 3);
+		assert_eq!(decoded.height, 2);
+		// Row 0 opaque pixels must match exactly; all alpha bytes must be 255 (no blank/transparent)
+		assert_eq!(&decoded.bytes[0..12], &[255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255]);
+		// Row 1 pixel 0 (white), pixel 1 (black), pixel 2 (50% red blended over white -> ~255, 127, 127, 255)
+		assert_eq!(&decoded.bytes[12..20], &[255, 255, 255, 255, 0, 0, 0, 255]);
+		assert_eq!(decoded.bytes[20], 255);
+		assert!((126..=128).contains(&decoded.bytes[21]));
+		assert!((126..=128).contains(&decoded.bytes[22]));
+		assert_eq!(decoded.bytes[23], 255);
+	}
+
+	#[test]
+	fn set_formats_coalesces_png_and_rgba_preserving_alpha() {
+		let mut cb = crate::Clipboard::new().unwrap();
+		let sample = sample_odd_width_rgba();
+		let mut png_bytes = Vec::new();
+		image::codecs::png::PngEncoder::new(&mut png_bytes)
+			.write_image(
+				&sample.bytes,
+				sample.width as u32,
+				sample.height as u32,
+				image::ExtendedColorType::Rgba8,
+			)
+			.unwrap();
+
+		cb.set_formats(&[
+			crate::ClipboardData::Image(ImageData::Rgba(sample.clone())),
+			crate::ClipboardData::Image(ImageData::png(png_bytes.clone().into())),
+		])
+		.unwrap();
+
+		let got = cb
+			.get_formats(&[
+				crate::ClipboardFormat::ImagePng,
+				crate::ClipboardFormat::ImageRgba,
+			])
+			.unwrap();
+		assert!(matches!(
+			&got[0],
+			crate::ClipboardData::Image(ImageData::Png(b)) if b.as_ref() == png_bytes.as_slice()
+		));
+		let crate::ClipboardData::Image(ImageData::Rgba(rgba)) = &got[1] else {
+			panic!("expected RGBA from DIBV5");
+		};
+		assert_eq!(rgba.width, sample.width);
+		assert_eq!(rgba.height, sample.height);
+		assert_eq!(rgba.bytes.as_ref(), sample.bytes.as_ref());
+
+		// Also verify ImagePng-only set_formats synthesizes CF_DIB and CF_DIBV5 accurately.
+		cb.set_formats(&[crate::ClipboardData::Image(ImageData::png(png_bytes.into()))])
+			.unwrap();
+		let got_rgba = cb.get_formats(&[crate::ClipboardFormat::ImageRgba]).unwrap();
+		let Some(crate::ClipboardData::Image(ImageData::Rgba(rgba))) = got_rgba.first() else {
+			panic!("expected RGBA synthesized from ImagePng-only set_formats");
+		};
+		assert_eq!(rgba.width, sample.width);
+		assert_eq!(rgba.height, sample.height);
+		assert_eq!(rgba.bytes.as_ref(), sample.bytes.as_ref());
+	}
+
+	#[test]
+	fn read_cf_dib_repairs_32bit_bi_rgb_zero_alpha() {
+		let pixels: [u8; 8] = [0, 0, 255, 0, 0, 255, 0, 0]; // BGR0: red, green with 0 alpha
+		let header = windows_sys::Win32::Graphics::Gdi::BITMAPINFOHEADER {
+			biSize: size_of::<windows_sys::Win32::Graphics::Gdi::BITMAPINFOHEADER>() as u32,
+			biWidth: 2,
+			biHeight: 1,
+			biPlanes: 1,
+			biBitCount: 32,
+			biCompression: BI_RGB as u32,
+			biSizeImage: pixels.len() as u32,
+			biXPelsPerMeter: 0,
+			biYPelsPerMeter: 0,
+			biClrUsed: 0,
+			biClrImportant: 0,
+		};
+		let header_bytes = unsafe {
+			std::slice::from_raw_parts(
+				(&header as *const _) as *const u8,
+				size_of::<windows_sys::Win32::Graphics::Gdi::BITMAPINFOHEADER>(),
+			)
+		};
+		let mut dib = Vec::with_capacity(header_bytes.len() + pixels.len());
+		dib.extend_from_slice(header_bytes);
+		dib.extend_from_slice(&pixels);
+
+		let ImageData::Rgba(image) = super::image_data::read_cf_dib(&dib).unwrap() else {
+			panic!("expected RGBA image");
+		};
+		assert_eq!(image.width, 2);
+		assert_eq!(image.height, 1);
+		assert_eq!(image.bytes.as_ref(), &[255, 0, 0, 255, 0, 255, 0, 255]);
 	}
 }
