@@ -796,7 +796,7 @@ fn serve_requests(context: Arc<Inner>) -> Result<(), Box<dyn std::error::Error>>
 				);
 				// Someone is requesting the clipboard content from us.
 				if let Err(e) = context.handle_selection_request(event) {
-					error!("Failed to handle selection request: {e}");
+					trace!("Failed to handle selection request: {e}");
 					continue;
 				}
 
