@@ -1437,8 +1437,8 @@ mod tests {
 		}
 		dib.extend_from_slice(&[1, 0, 32, 0]); // planes, bit count
 		dib.extend_from_slice(&[0; 24]); // BI_RGB, no size, resolution or palette
-		// The same pixels, bottom-up and BGRA.
-		dib.extend_from_slice(&[255, 0, 0, 255, 255, 255, 255, 255, 0, 0, 255, 255, 0, 255, 0, 255]);
+		dib.extend_from_slice(&[255, 0, 0, 255, 255, 255, 255, 255]); // the PNG's bottom row, BGRA
+		dib.extend_from_slice(&[0, 0, 255, 255, 0, 255, 0, 255]); // its top row
 		{
 			let _open = clipboard_win::Clipboard::new_attempts(10).unwrap();
 			clipboard_win::raw::empty().unwrap();
