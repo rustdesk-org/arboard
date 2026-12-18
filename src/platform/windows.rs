@@ -229,7 +229,7 @@ mod image_data {
 		let pixel_data_start = if has_profile {
 			header.bV5ProfileData as isize + header.bV5ProfileSize as isize
 		} else {
-			(header_size + appended_bitfield_mask_len(header, dibv5.len())) as isize
+			(header_size + appended_bitfield_mask_len(header, dibv5)) as isize
 		};
 
 		unsafe {
@@ -302,11 +302,12 @@ mod image_data {
 	/// pixels, which shifts the whole image and wraps each row's last three
 	/// columns onto the left edge of the next one.
 	///
-	/// The two layouts are distinguished by the buffer length: the mask block
-	/// is only skipped when the buffer is genuinely large enough to hold it in
-	/// addition to a full image, so producers that follow the spec keep
-	/// working.
-	fn appended_bitfield_mask_len(header: &BITMAPV5HEADER, total_len: usize) -> usize {
+	/// The mask block is only skipped when the buffer is large enough to hold
+	/// it in addition to a full image and the 12 bytes after the header repeat
+	/// the header's masks, so producers that follow the spec keep working. The
+	/// length alone is not enough: the clipboard block can be larger than the
+	/// image (`GlobalSize` may exceed the requested size).
+	fn appended_bitfield_mask_len(header: &BITMAPV5HEADER, dibv5: &[u8]) -> usize {
 		const MASK_LEN: usize = 3 * size_of::<u32>();
 
 		if header.bV5Compression != BI_BITFIELDS {
@@ -326,13 +327,18 @@ mod image_data {
 			return 0;
 		};
 
-		let needed = size_of::<BITMAPV5HEADER>()
-			.checked_add(MASK_LEN)
-			.and_then(|n| n.checked_add(pixels_len));
+		let header_size = size_of::<BITMAPV5HEADER>();
+		let needed = header_size.checked_add(MASK_LEN).and_then(|n| n.checked_add(pixels_len));
+		let appended = match needed {
+			Some(needed) if dibv5.len() >= needed => &dibv5[header_size..header_size + MASK_LEN],
+			_ => return 0,
+		};
 
-		match needed {
-			Some(needed) if total_len >= needed => MASK_LEN,
-			_ => 0,
+		let masks = [header.bV5RedMask, header.bV5GreenMask, header.bV5BlueMask];
+		if appended.chunks_exact(4).zip(masks).all(|(bytes, mask)| bytes == mask.to_le_bytes()) {
+			MASK_LEN
+		} else {
+			0
 		}
 	}
 
@@ -1349,7 +1355,7 @@ mod tests {
 	#[test]
 	fn read_cf_dibv5_skips_appended_bitfield_masks() {
 		let data =
-			dibv5_test_data_with_appended_masks(2, 1, 0xff000000, &[0, 0, 255, 0, 0, 255, 0, 0]);
+			dibv5_test_data_with_appended_masks(2, 1, 0xff000000, &[30, 20, 10, 0, 60, 50, 40, 0]);
 
 		let ImageData::Rgba(image) = read_cf_dibv5(&data).unwrap() else {
 			panic!("expected RGBA image");
@@ -1357,7 +1363,22 @@ mod tests {
 
 		assert_eq!(image.width, 2);
 		assert_eq!(image.height, 1);
-		assert_eq!(image.bytes.as_ref(), &[255, 0, 0, 0, 0, 255, 0, 0]);
+		assert_eq!(image.bytes.as_ref(), &[10, 20, 30, 0, 40, 50, 60, 0]);
+	}
+
+	/// A clipboard block can be larger than the image it holds; spare bytes
+	/// after the pixels must not be mistaken for an appended mask block.
+	#[test]
+	fn read_cf_dibv5_ignores_trailing_bytes() {
+		let mut data =
+			dibv5_test_data(2, 1, BI_BITFIELDS, 0xff000000, &[30, 20, 10, 0, 60, 50, 40, 0]);
+		data.extend_from_slice(&[0; 12]);
+
+		let ImageData::Rgba(image) = read_cf_dibv5(&data).unwrap() else {
+			panic!("expected RGBA image");
+		};
+
+		assert_eq!(image.bytes.as_ref(), &[10, 20, 30, 0, 40, 50, 60, 0]);
 	}
 
 	#[test]
