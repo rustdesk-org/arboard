@@ -212,7 +212,7 @@ mod image_data {
 		})
 	}
 
-	fn add_png_file_format(format_name: &str, buf: &[u8]) -> Result<(), Error> {
+	pub(super) fn add_png_file_format(format_name: &str, buf: &[u8]) -> Result<(), Error> {
 		let format_id = register_format_(format_name)?;
 
 		let data_size = buf.len();
@@ -1096,9 +1096,11 @@ impl<'clipboard> Set<'clipboard> {
 				ClipboardData::Html(html) => {
 					Self::html_without_alt_(html.clone().into())?;
 				}
-				// The RGBA image of the same batch already provides CF_DIBV5.
+				// The RGBA image of the same batch already provides CF_DIBV5 and the native "PNG".
+				// A peer reads this PNG apart from the RGBA, so it can be another or a broken image;
+				// it only replaces "image/png", as before.
 				ClipboardData::Image(ImageData::Png(png)) if has_rgba => {
-					image_data::add_png_file(png)?;
+					image_data::add_png_file_format(CFSTR_MIME_PNG, png)?;
 				}
 				ClipboardData::Image(image) => {
 					Self::image_(image.clone())?;
@@ -1390,6 +1392,24 @@ mod tests {
 		assert_eq!((image.width, image.height), (2, 2));
 		assert_eq!(image.bytes.as_ref(), rgba.as_slice());
 
+		// With an RGBA, the native "PNG" is encoded from it, even if the PNG beside it differs.
+		let mut other = Vec::new();
+		image::codecs::png::PngEncoder::new(&mut other)
+			.write_image(&[0, 0, 0, 255], 1, 1, image::ExtendedColorType::Rgba8)
+			.unwrap();
+		clipboard
+			.set_formats(&[
+				crate::ClipboardData::Image(ImageData::rgba(2, 2, rgba.clone().into())),
+				crate::ClipboardData::Image(ImageData::png(other.into())),
+			])
+			.unwrap();
+		let mut native = Vec::new();
+		{
+			let _open = clipboard_win::Clipboard::new_attempts(10).unwrap();
+			clipboard_win::raw::get_vec(native_png, &mut native).unwrap();
+		}
+		assert_eq!(native, png);
+
 		// A PNG that another app put only under the native name is read.
 		{
 			let _open = clipboard_win::Clipboard::new_attempts(10).unwrap();
@@ -1412,7 +1432,8 @@ mod tests {
 		}
 		dib.extend_from_slice(&[1, 0, 32, 0]); // planes, bit count
 		dib.extend_from_slice(&[0; 24]); // BI_RGB, no size, resolution or palette
-		dib.extend_from_slice(&rgba);
+		// The same pixels, bottom-up and BGRA.
+		dib.extend_from_slice(&[255, 0, 0, 255, 255, 255, 255, 255, 0, 0, 255, 255, 0, 255, 0, 255]);
 		{
 			let _open = clipboard_win::Clipboard::new_attempts(10).unwrap();
 			clipboard_win::raw::empty().unwrap();
