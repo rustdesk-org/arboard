@@ -170,6 +170,11 @@ mod image_data {
 				ExtendedColorType::Rgba8,
 			)
 			.map_err(|e| into_unknown("failed to write png from rgba", e))?;
+		// Some screenshot tools leave every alpha byte 0, and RustDesk before 1.4.8 sends that
+		// on. Apps that read the native "PNG" first would paste it blank, so leave them the bitmap.
+		if image.bytes.chunks_exact(4).all(|pixel| pixel[3] == 0) {
+			return add_png_file_format(CFSTR_MIME_PNG, &buf);
+		}
 		add_png_file(&buf)
 	}
 
