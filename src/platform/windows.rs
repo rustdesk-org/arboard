@@ -740,7 +740,7 @@ impl<'clipboard> Get<'clipboard> {
 
 	fn image_() -> Result<ImageData<'static>, Error> {
 		match Self::image_svg() {
-			Err(Error::ContentNotAvailable) => match Self::image_png() {
+			Err(Error::ContentNotAvailable) => match Self::image_png(true) {
 				Err(Error::ContentNotAvailable) => Self::image_dibv5(),
 				result => result,
 			},
@@ -763,9 +763,12 @@ impl<'clipboard> Get<'clipboard> {
 		image_data::read_cf_dibv5(&data)
 	}
 
-	fn image_png() -> Result<ImageData<'static>, Error> {
+	fn image_png(native: bool) -> Result<ImageData<'static>, Error> {
 		let mut format = register_format_(CFSTR_MIME_PNG)?;
 		if !clipboard_win::is_format_avail(format) {
+			if !native {
+				return Err(Error::ContentNotAvailable);
+			}
 			format = register_format_(CFSTR_WIN_PNG)?;
 			if !clipboard_win::is_format_avail(format) {
 				return Err(Error::ContentNotAvailable);
@@ -852,7 +855,12 @@ impl<'clipboard> Get<'clipboard> {
 						cur_err = Some(e);
 					}
 				},
-				ClipboardFormat::ImagePng => match Self::image_png() {
+				// An app can offer one image both as a bitmap and as a native "PNG". If an ImageRgba
+				// requested earlier in this call read the bitmap, the native "PNG" is skipped, or a
+				// peer would paste the image twice.
+				ClipboardFormat::ImagePng => match Self::image_png(
+					!results.iter().any(|d| matches!(d, ClipboardData::Image(ImageData::Rgba(_)))),
+				) {
 					Ok(image) => results.push(ClipboardData::Image(image)),
 					Err(Error::ContentNotAvailable) => results.push(ClipboardData::None),
 					Err(e) => {
@@ -1395,6 +1403,31 @@ mod tests {
 				[crate::ClipboardData::Image(ImageData::Png(bytes))] if bytes.as_ref() == png.as_slice()
 			),
 			"expected the native PNG, got {got:?}"
+		);
+
+		// Next to a bitmap, the native PNG is the same image, so only the RGBA is read.
+		let mut dib = Vec::new();
+		for v in [40u32, 2, 2] {
+			dib.extend_from_slice(&v.to_le_bytes());
+		}
+		dib.extend_from_slice(&[1, 0, 32, 0]); // planes, bit count
+		dib.extend_from_slice(&[0; 24]); // BI_RGB, no size, resolution or palette
+		dib.extend_from_slice(&rgba);
+		{
+			let _open = clipboard_win::Clipboard::new_attempts(10).unwrap();
+			clipboard_win::raw::empty().unwrap();
+			clipboard_win::raw::set_without_clear(native_png, &png).unwrap();
+			clipboard_win::raw::set_without_clear(clipboard_win::formats::CF_DIB, &dib).unwrap();
+		}
+		let got = clipboard
+			.get_formats(&[crate::ClipboardFormat::ImageRgba, crate::ClipboardFormat::ImagePng])
+			.unwrap();
+		assert!(
+			matches!(
+				got.as_slice(),
+				[crate::ClipboardData::Image(ImageData::Rgba(_)), crate::ClipboardData::None]
+			),
+			"expected only the RGBA, got {got:?}"
 		);
 	}
 }
