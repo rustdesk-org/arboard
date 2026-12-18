@@ -41,6 +41,26 @@ mod url_encode {
 	}
 }
 
+/// The indexes of the first RGBA and the first PNG in `data`, if the PNG header has the RGBA's
+/// size and the PNG ends with IEND. Any other PNG is another, a broken or a truncated image.
+fn image_pair(data: &[ClipboardData]) -> Option<(usize, usize)> {
+	let rgba = data.iter().position(|d| matches!(d, ClipboardData::Image(ImageData::Rgba(_))))?;
+	let png = data.iter().position(|d| matches!(d, ClipboardData::Image(ImageData::Png(_))))?;
+	let (ClipboardData::Image(ImageData::Rgba(image)), ClipboardData::Image(ImageData::Png(bytes))) =
+		(&data[rgba], &data[png])
+	else {
+		return None;
+	};
+	// The signature is followed by the IHDR chunk: length, type, then width and height.
+	let header = bytes.get(..24)?;
+	let size = |b: &[u8]| u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize;
+	let matches = header.starts_with(b"\x89PNG\r\n\x1a\n")
+		&& &header[12..16] == b"IHDR"
+		&& (size(&header[16..20]), size(&header[20..24])) == (image.width, image.height)
+		&& bytes.ends_with(b"\0\0\0\0IEND\xae\x42\x60\x82");
+	matches.then_some((rgba, png))
+}
+
 /// Returns an NSImage object on success.
 fn image_from_pixels(
 	pixels: Vec<u8>,
@@ -649,17 +669,19 @@ impl<'clipboard> Set<'clipboard> {
 			let main_item = objc2_app_kit::NSPasteboardItem::new();
 			let mut has_main_item_data = false;
 
-			// An RGBA and a PNG in one call are the same image read from two formats. Apps
-			// paste every item, so give both representations one item.
-			let has_rgba =
-				data.iter().any(|d| matches!(d, ClipboardData::Image(ImageData::Rgba(_))));
-			let has_png = data.iter().any(|d| matches!(d, ClipboardData::Image(ImageData::Png(_))));
+			// RustDesk sends one copied image as both RGBA and PNG, and apps paste every item,
+			// so the pair shares one item.
+			let pair = image_pair(data);
+			let in_pair = |i: usize| pair.map_or(false, |(rgba, png)| i == rgba || i == png);
 			let image_item = objc2_app_kit::NSPasteboardItem::new();
 
 			let mut write_objects: Vec<Id<ProtocolObject<(dyn NSPasteboardWriting + 'static)>>> =
 				vec![];
 
-			for d in data {
+			for (i, d) in data.iter().enumerate() {
+				if pair.map(|(rgba, png)| rgba.min(png)) == Some(i) {
+					write_objects.push(ProtocolObject::from_id(image_item.clone()));
+				}
 				match d {
 					// Text-based formats go into the main_item as different representations
 					ClipboardData::Text(text) => {
@@ -682,7 +704,7 @@ impl<'clipboard> Set<'clipboard> {
 							let pixels = data.bytes.clone().into();
 							let image = image_from_pixels(pixels, data.width, data.height)
 								.map_err(|e| into_unknown("failed to get rgba from pixels", e))?;
-							if has_png {
+							if in_pair(i) {
 								let tiff =
 									image.TIFFRepresentation().ok_or_else(|| Error::Unknown {
 										description: "Failed to get the TIFF of the image".into(),
@@ -700,7 +722,7 @@ impl<'clipboard> Set<'clipboard> {
 									description: "Failed to create NSData from bytes".into(),
 								});
 							}
-							if has_rgba {
+							if in_pair(i) {
 								image_item.setData_forType(
 									&*(nsdata as *const NSData),
 									NSPasteboardTypePNG,
@@ -748,10 +770,6 @@ impl<'clipboard> Set<'clipboard> {
 				}
 			}
 
-			if has_rgba && has_png {
-				write_objects.push(ProtocolObject::from_id(image_item));
-			}
-
 			// Add the main item first if it has data
 			if has_main_item_data {
 				write_objects.insert(0, ProtocolObject::from_id(main_item));
@@ -793,7 +811,7 @@ mod tests {
 	use super::*;
 
 	#[test]
-	fn rgba_and_png_are_one_item() {
+	fn rgba_and_png_of_one_image_are_one_item() {
 		// A 1x1 red PNG.
 		const PNG: &[u8] = &[
 			137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1,
@@ -805,27 +823,44 @@ mod tests {
 		let name = NSString::from_str(&format!("arboard.test.{}", std::process::id()));
 		let mut clipboard =
 			Clipboard { pasteboard: unsafe { NSPasteboard::pasteboardWithName(&name) } };
-		let set = Set::new(&mut clipboard).formats(&[
-			ClipboardData::Image(ImageData::rgba(1, 1, Cow::Borrowed(&[255, 0, 0, 255]))),
-			ClipboardData::Image(ImageData::png(Cow::Borrowed(PNG))),
-			ClipboardData::Special(("dyn.arboard.test.owner".to_owned(), vec![1])),
-		]);
-		let image_items: Vec<(bool, bool)> = unsafe { clipboard.pasteboard.pasteboardItems() }
-			.unwrap()
-			.iter()
-			.map(|item| unsafe {
-				(
-					item.dataForType(objc2_app_kit::NSPasteboardTypeTIFF).is_some(),
-					item.dataForType(NSPasteboardTypePNG)
-						.map(|d| d.bytes() == PNG)
-						.unwrap_or(false),
-				)
-			})
-			.filter(|&(tiff, png)| tiff || png)
-			.collect();
+		// Writes a red RGBA of `width` x 1 with `png`, then lists each image item's TIFF and PNG.
+		let mut write = |width: usize, png: &[u8]| {
+			let set = Set::new(&mut clipboard).formats(&[
+				ClipboardData::Image(ImageData::rgba(
+					width,
+					1,
+					Cow::Owned([255, 0, 0, 255].repeat(width)),
+				)),
+				ClipboardData::Image(ImageData::png(Cow::Owned(png.to_vec()))),
+				ClipboardData::Special(("dyn.arboard.test.owner".to_owned(), vec![1])),
+			]);
+			let items: Vec<(bool, bool)> = unsafe { clipboard.pasteboard.pasteboardItems() }
+				.map(|items| {
+					items
+						.iter()
+						.map(|item| unsafe {
+							(
+								item.dataForType(objc2_app_kit::NSPasteboardTypeTIFF).is_some(),
+								item.dataForType(NSPasteboardTypePNG).is_some(),
+							)
+						})
+						.filter(|&(tiff, png)| tiff || png)
+						.collect()
+				})
+				.unwrap_or_default();
+			(set, items)
+		};
+		let (same_set, same) = write(1, PNG);
+		let (other_set, other) = write(2, PNG);
+		let (cut_set, cut) = write(1, &PNG[..PNG.len() - 12]);
 		let _: () = unsafe { msg_send![&clipboard.pasteboard, releaseGlobally] };
-		set.unwrap();
+		same_set.unwrap();
+		other_set.unwrap();
+		cut_set.unwrap();
 		// Apps paste every item, so two items would paste the image twice.
-		assert_eq!(image_items, [(true, true)]);
+		assert_eq!(same, [(true, true)]);
+		// A PNG of another size is another image, and keeps its own item, as does a truncated PNG.
+		assert_eq!(other, [(true, false), (false, true)]);
+		assert_eq!(cut, [(true, false), (false, true)]);
 	}
 }
