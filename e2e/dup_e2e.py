@@ -53,6 +53,7 @@ CASES = [
     ("winforms-image-64x32", 10, lambda i: ps("image", 64, 32, i)),
     ("winforms-image-1920x1080", 5, lambda i: ps("image", 1920, 1080, i)),
     ("winforms-image-3840x2160", 3, lambda i: ps("image", 3840, 2160, i)),
+    ("winforms-image-7680x4320", 2, lambda i: ps("image", 7680, 4320, i)),
     ("winforms-text", 10, lambda i: ps("text", 0, 0, i)),
     ("set-clipboard-text", 5, lambda i: ps("settext", 0, 0, i)),
     ("direct-dib", 5, lambda i: exp.place("dibrgb")),
