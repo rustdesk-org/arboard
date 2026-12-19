@@ -26,10 +26,10 @@ index ffb56cf83..833cc57bf 100644
                      }
                      #[cfg(all(target_os = "linux", feature = "unix-file-copy-paste"))]
 diff --git a/src/clipboard.rs b/src/clipboard.rs
-index 3c284b80e..bbad44d3d 100644
+index 3c284b80e..cbff7e2e7 100644
 --- a/src/clipboard.rs
 +++ b/src/clipboard.rs
-@@ -81,6 +81,71 @@ pub fn check_clipboard(
+@@ -81,6 +81,72 @@ pub fn check_clipboard(
      Some(msg)
  }
  
@@ -55,13 +55,14 @@ index 3c284b80e..bbad44d3d 100644
 +    };
 +    // 0 means the sequence number is not available; read every change then.
 +    let mut seq = unsafe { GetClipboardSequenceNumber() };
-+    // The file clipboard sends a file copy at once. Its text, sent later, would replace the files
-+    // on the peer.
-+    if unsafe { IsClipboardFormatAvailable(CF_HDROP) } != 0 {
-+        return Some(seq);
-+    }
 +    if seq != 0 && seq == last_read {
 +        return None;
++    }
++    // The file clipboard sends a file copy at once. Its text, sent later, would replace the files
++    // on the peer.
++    let has_files = || unsafe { IsClipboardFormatAvailable(CF_HDROP) } != 0;
++    if has_files() {
++        return Some(seq);
 +    }
 +    let start = Instant::now();
 +    let mut settled_from = start;
@@ -71,8 +72,8 @@ index 3c284b80e..bbad44d3d 100644
 +        }
 +        std::thread::sleep(POLL);
 +        let now = unsafe { GetClipboardSequenceNumber() };
-+        // A number seen after a takeover belongs to the new writer.
-+        if !is_ole_clipboard_owner() {
++        // A number seen after a takeover, or with files on offer, belongs to a new copy.
++        if !is_ole_clipboard_owner() || has_files() {
 +            break;
 +        }
 +        // OleFlushClipboard keeps the clipboard open while it renders, without a new number.
@@ -81,8 +82,8 @@ index 3c284b80e..bbad44d3d 100644
 +            settled_from = Instant::now();
 +        }
 +    }
-+    // The owner is no longer OLE: a writer that changed the clipboard, or an OLE owner that went
-+    // away without changing it.
++    // A new copy is read by its own notification. Otherwise the OLE owner went away, or offered
++    // files, without changing the clipboard.
 +    (unsafe { GetClipboardSequenceNumber() } == seq).then_some(seq)
 +}
 +
