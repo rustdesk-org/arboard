@@ -26,10 +26,10 @@ index ffb56cf83..833cc57bf 100644
                      }
                      #[cfg(all(target_os = "linux", feature = "unix-file-copy-paste"))]
 diff --git a/src/clipboard.rs b/src/clipboard.rs
-index 3c284b80e..9415d8253 100644
+index 3c284b80e..bbad44d3d 100644
 --- a/src/clipboard.rs
 +++ b/src/clipboard.rs
-@@ -81,6 +81,63 @@ pub fn check_clipboard(
+@@ -81,6 +81,71 @@ pub fn check_clipboard(
      Some(msg)
  }
  
@@ -42,16 +42,24 @@ index 3c284b80e..9415d8253 100644
 +/// Returns the clipboard sequence number to read at, or `None` to skip this change: `last_read`
 +/// already read it, or another writer took over during the wait and the notification of its change
 +/// reads it. While OLE owns the clipboard, this waits until the clipboard has been closed and
-+/// unchanged for `CLIPBOARD_SETTLE`, at most `MAX_WAIT`; any other owner is read at once, as before.
++/// unchanged for `CLIPBOARD_SETTLE`, at most `MAX_WAIT`; any other owner, and a copy with files, is
++/// read at once, as before.
 +#[cfg(target_os = "windows")]
 +pub fn settled_clipboard_seq(last_read: u32) -> Option<u32> {
 +    const CLIPBOARD_SETTLE: Duration = Duration::from_millis(200);
 +    const POLL: Duration = Duration::from_millis(20);
 +    const MAX_WAIT: Duration = Duration::from_secs(2);
 +    use std::time::Instant;
-+    use winapi::um::winuser::{GetClipboardSequenceNumber, GetOpenClipboardWindow};
++    use winapi::um::winuser::{
++        GetClipboardSequenceNumber, GetOpenClipboardWindow, IsClipboardFormatAvailable, CF_HDROP,
++    };
 +    // 0 means the sequence number is not available; read every change then.
 +    let mut seq = unsafe { GetClipboardSequenceNumber() };
++    // The file clipboard sends a file copy at once. Its text, sent later, would replace the files
++    // on the peer.
++    if unsafe { IsClipboardFormatAvailable(CF_HDROP) } != 0 {
++        return Some(seq);
++    }
 +    if seq != 0 && seq == last_read {
 +        return None;
 +    }

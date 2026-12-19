@@ -17,6 +17,16 @@ $sw = [Diagnostics.Stopwatch]::StartNew()
 try {
     if ($Kind -eq 'text') { [System.Windows.Forms.Clipboard]::SetText("winforms text $Seed") }
     elseif ($Kind -eq 'settext') { Set-Clipboard -Value "Set-Clipboard text $Seed" }
+    elseif ($Kind -eq 'filestext') {
+        $f = Join-Path $env:TEMP "clip-e2e-file-$Seed.txt"
+        Set-Content -Path $f -Value "file $Seed"
+        $o = New-Object System.Windows.Forms.DataObject
+        $list = New-Object System.Collections.Specialized.StringCollection
+        [void]$list.Add($f)
+        $o.SetFileDropList($list)
+        $o.SetText("files and text $Seed")
+        [System.Windows.Forms.Clipboard]::SetDataObject($o, $true)
+    }
     else { [System.Windows.Forms.Clipboard]::SetImage($bmp) }
     "ok ms=$($sw.ElapsedMilliseconds)"
 } catch {
