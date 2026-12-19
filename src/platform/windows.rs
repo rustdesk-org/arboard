@@ -232,6 +232,12 @@ mod image_data {
 			header_size as isize
 		};
 
+		if !dibv5_holds_declared_data(header, pixel_data_start, dibv5.len()) {
+			return Err(Error::unknown(
+				"When reading the DIBV5 data, its header did not match the data the clipboard held.",
+			));
+		}
+
 		unsafe {
 			let image_bytes = dibv5.as_ptr().offset(pixel_data_start) as *const _;
 			let hdc = get_screen_device_context()?;
@@ -280,6 +286,51 @@ mod image_data {
 			let result = ImageData::rgba(w as _, h as _, Cow::Owned(result_bytes));
 			Ok(result)
 		}
+	}
+
+	/// Whether `header` can be sized here and `len` bytes hold everything `CreateDIBitmap` reads for
+	/// it: the header with its colour table, and the pixel rows from `pixel_data_start`. Clipboard
+	/// data comes from other processes, and Windows does not check it against its header.
+	fn dibv5_holds_declared_data(
+		header: &BITMAPV5HEADER,
+		pixel_data_start: isize,
+		len: usize,
+	) -> bool {
+		use windows_sys::Win32::Graphics::Gdi::{BI_JPEG, BI_PNG, BI_RLE4, BI_RLE8};
+
+		// Without a profile the pixels are read right after a full BITMAPV5HEADER, and GDI reads a
+		// 12-byte BITMAPCOREHEADER's fields at other offsets. Every DIB has exactly one plane.
+		if (header.bV5Size as usize) < size_of::<BITMAPV5HEADER>() || header.bV5Planes != 1 {
+			return false;
+		}
+		let bit_count = usize::from(header.bV5BitCount);
+		let colors = match header.bV5ClrUsed as usize {
+			0 if bit_count <= 8 => 1 << bit_count,
+			n => n,
+		};
+		let info_len = colors
+			.checked_mul(size_of::<RGBQUAD>())
+			.and_then(|n| n.checked_add(header.bV5Size as usize));
+		let pixels_len = match header.bV5Compression {
+			BI_RGB | BI_BITFIELDS => {
+				// Each row of a DIB is padded out to a 4-byte boundary.
+				let row_bits = (header.bV5Width.unsigned_abs() as usize).checked_mul(bit_count);
+				let stride =
+					row_bits.and_then(|bits| bits.checked_add(31)).map(|bits| bits / 32 * 4);
+				stride
+					.and_then(|stride| stride.checked_mul(header.bV5Height.unsigned_abs() as usize))
+			}
+			// Only uncompressed bitmaps may leave the size at 0.
+			BI_RLE8 | BI_RLE4 | BI_JPEG | BI_PNG if header.bV5SizeImage != 0 => {
+				Some(header.bV5SizeImage as usize)
+			}
+			_ => None,
+		};
+		let pixels_end = usize::try_from(pixel_data_start)
+			.ok()
+			.zip(pixels_len)
+			.and_then(|(start, pixels_len)| start.checked_add(pixels_len));
+		matches!((info_len, pixels_end), (Some(info_len), Some(end)) if info_len <= len && end <= len)
 	}
 
 	#[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1286,5 +1337,14 @@ mod tests {
 		assert_eq!(image.width, 2);
 		assert_eq!(image.height, 1);
 		assert_eq!(image.bytes.as_ref(), &[255, 0, 0, 0, 0, 255, 0, 0]);
+	}
+
+	#[test]
+	fn read_cf_dibv5_rejects_fewer_pixels_than_the_header_declares() {
+		let mut data = dibv5_test_data(2, 2, BI_BITFIELDS, 0xff000000, &[0x80; 16]);
+		// Drop the last row; the header still says 2x2.
+		data.truncate(data.len() - 8);
+
+		assert!(read_cf_dibv5(&data).is_err());
 	}
 }
