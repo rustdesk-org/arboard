@@ -86,10 +86,9 @@ Add-LocalGroupMember -Group Administrators -Member $user
 $account = "$env:COMPUTERNAME\$user"
 cmdkey "/generic:TERMSRV/127.0.0.2" "/user:$account" "/pass:$upw" | Out-Null
 # No clipboard redirection: rdpclip and mstsc would otherwise copy each session's clipboard into
-# the other one.
-$rdp = "$env:RUNNER_TEMP\host.rdp"
-[IO.File]::WriteAllText($rdp, "full address:s:127.0.0.2`r`nredirectclipboard:i:0`r`ndesktopwidth:i:1024`r`ndesktopheight:i:768`r`nprompt for credentials:i:0`r`nauthentication level:i:0`r`n", $utf8)
-$mstsc = Start-Process mstsc.exe -ArgumentList $rdp -PassThru
+# the other one. The policy and the listener setting above turn it off; an .rdp file that does it
+# makes mstsc ask first.
+$mstsc = Start-Process mstsc.exe -ArgumentList '/v:127.0.0.2 /w:1024 /h:768' -PassThru
 $sid = $null
 $deadline = (Get-Date).AddSeconds(120)
 while (-not $sid -and (Get-Date) -lt $deadline) {

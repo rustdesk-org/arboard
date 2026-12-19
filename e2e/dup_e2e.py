@@ -49,6 +49,28 @@ def direct_text_then_restore(seed):
     return f"{a} {direct_text(f'{seed} restored')}"
 
 
+def ole_then_direct_other_process(seed, hold=0.5):
+    # The OLE copy in one process, then 50 ms later a direct write from this one that keeps the
+    # clipboard open for `hold` after SetClipboardData.
+    p = subprocess.Popen(["powershell.exe", "-NoProfile", "-STA", "-ExecutionPolicy", "Bypass", "-File",
+                          os.path.join(HERE, "winforms_hold.ps1"), "-Seed", str(seed)],
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    first = p.stdout.readline().strip()
+    time.sleep(0.05)
+    exp.open_cb()
+    exp.EmptyClipboard()
+    data = f"direct held text {seed}".encode("utf-16-le") + b"\0\0"
+    hg = exp.GlobalAlloc(0x0042, len(data))
+    ptr = exp.GlobalLock(hg)
+    exp.ctypes.memmove(ptr, data, len(data))
+    exp.GlobalUnlock(hg)
+    ok = bool(exp.SetClipboardData(13, hg))
+    time.sleep(hold)
+    exp.CloseClipboard()
+    rest = p.communicate(timeout=60)[0].strip()
+    return f"{first}; direct placed={ok} {rest}"[-300:]
+
+
 def ole_then_direct(seed):
     p = subprocess.run(["powershell.exe", "-NoProfile", "-STA", "-ExecutionPolicy", "Bypass", "-File",
                         os.path.join(HERE, "ole_then_direct.ps1"), "-Seed", str(seed)],
@@ -59,6 +81,7 @@ def ole_then_direct(seed):
 # Text whose sends are counted on their own: the content the clipboard ends with.
 FINAL_TEXT = {
     "ole-then-direct-held": lambda i: f"direct held text {i}",
+    "ole-then-direct-held-same-thread": lambda i: f"direct held text {i}",
 }
 
 
@@ -73,7 +96,8 @@ CASES = [
     ("direct-dib", 5, lambda i: exp.place("dibrgb")),
     ("direct-text", 5, direct_text),
     ("direct-text-then-restore", 5, direct_text_then_restore),
-    ("ole-then-direct-held", 5, ole_then_direct),
+    ("ole-then-direct-held", 5, ole_then_direct_other_process),
+    ("ole-then-direct-held-same-thread", 5, ole_then_direct),
 ]
 
 
@@ -139,6 +163,10 @@ def main():
             row = {"writer": log, "changes": len(ch),
                    "change_gaps_ms": [round((b["t"] - a["t"]) * 1000) for a, b in zip(ch, ch[1:])],
                    "change_formats": [e["formats"] for e in ch], "owners": [e["owner"] for e in ch]}
+            if name in FINAL_TEXT:
+                data, _ = exp.raw(13)
+                text = (data or b"").decode("utf-16-le", "ignore").split("\0")[0]
+                row["clipboard_ends_with_it"] = text == FINAL_TEXT[name](i)
             if conn:
                 row["sends"] = len(conn.clips)
                 if name in FINAL_TEXT:
