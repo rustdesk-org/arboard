@@ -49,6 +49,19 @@ def direct_text_then_restore(seed):
     return f"{a} {direct_text(f'{seed} restored')}"
 
 
+def ole_then_direct(seed):
+    p = subprocess.run(["powershell.exe", "-NoProfile", "-STA", "-ExecutionPolicy", "Bypass", "-File",
+                        os.path.join(HERE, "ole_then_direct.ps1"), "-Seed", str(seed)],
+                       capture_output=True, text=True, timeout=180)
+    return (p.stdout + p.stderr).strip().replace("\n", " | ")[-300:]
+
+
+# Text whose sends are counted on their own: the content the clipboard ends with.
+FINAL_TEXT = {
+    "ole-then-direct-held": lambda i: f"direct held text {i}",
+}
+
+
 CASES = [
     ("winforms-image-64x32", 10, lambda i: ps("image", 64, 32, i)),
     ("winforms-image-1920x1080", 5, lambda i: ps("image", 1920, 1080, i)),
@@ -59,7 +72,12 @@ CASES = [
     ("direct-dib", 5, lambda i: exp.place("dibrgb")),
     ("direct-text", 5, direct_text),
     ("direct-text-then-restore", 5, direct_text_then_restore),
+    ("ole-then-direct-held", 5, ole_then_direct),
 ]
+
+
+def row_received(conn):
+    return [[clip_summary(c) for c in m] for m in conn.clips]
 
 
 def clip_summary(c):
@@ -122,6 +140,9 @@ def main():
                    "change_formats": [e["formats"] for e in ch], "owners": [e["owner"] for e in ch]}
             if conn:
                 row["sends"] = len(conn.clips)
+                if name in FINAL_TEXT:
+                    want = "Text " + hashlib.sha256(FINAL_TEXT[name](i).encode()).hexdigest()[:10]
+                    row["final_text_sends"] = sum(want in m for m in row_received(conn))
                 row["received"] = [[clip_summary(c) for c in m] for m in conn.clips]
             if host_mon:
                 # RustDesk marks what it writes with its owner format; each such write in the host
@@ -138,6 +159,8 @@ def main():
         }
         if conn:
             summary["sends_per_copy"] = dict(collections.Counter(r["sends"] for r in rows))
+            if name in FINAL_TEXT:
+                summary["final_text_sends_per_copy"] = dict(collections.Counter(r["final_text_sends"] for r in rows))
             summary["distinct_sends_per_copy"] = dict(collections.Counter(
                 len({json.dumps(m) for m in r["received"]}) for r in rows))
             summary["repeated_sends_identical"] = sum(

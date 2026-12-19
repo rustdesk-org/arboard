@@ -26,10 +26,10 @@ index ffb56cf83..833cc57bf 100644
                      }
                      #[cfg(all(target_os = "linux", feature = "unix-file-copy-paste"))]
 diff --git a/src/clipboard.rs b/src/clipboard.rs
-index 3c284b80e..d29335267 100644
+index 3c284b80e..9415d8253 100644
 --- a/src/clipboard.rs
 +++ b/src/clipboard.rs
-@@ -81,6 +81,59 @@ pub fn check_clipboard(
+@@ -81,6 +81,63 @@ pub fn check_clipboard(
      Some(msg)
  }
  
@@ -63,6 +63,10 @@ index 3c284b80e..d29335267 100644
 +        }
 +        std::thread::sleep(POLL);
 +        let now = unsafe { GetClipboardSequenceNumber() };
++        // A number seen after a takeover belongs to the new writer.
++        if !is_ole_clipboard_owner() {
++            break;
++        }
 +        // OleFlushClipboard keeps the clipboard open while it renders, without a new number.
 +        if now != seq || !unsafe { GetOpenClipboardWindow() }.is_null() {
 +            seq = now;
