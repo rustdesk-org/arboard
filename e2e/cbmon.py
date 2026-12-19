@@ -54,7 +54,7 @@ def fmt_name(f):
 def owner():
     hwnd = u32.GetClipboardOwner()
     if not hwnd:
-        return None, None
+        return None, None, None
     cls = ctypes.create_unicode_buffer(256)
     u32.GetClassNameW(hwnd, cls, 256)
     pid = wt.DWORD()
@@ -67,7 +67,7 @@ def owner():
         if k32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(n)):
             name = buf.value.rsplit("\\", 1)[-1]
         k32.CloseHandle(h)
-    return name, cls.value
+    return name, cls.value, pid.value
 
 
 @WNDPROC
@@ -76,9 +76,10 @@ def proc(hwnd, msg, wp, lp):
         arr = (wt.UINT * 64)()
         n = wt.UINT()
         u32.GetUpdatedClipboardFormats(arr, 64, ctypes.byref(n))
-        proc_name, cls = owner()
+        proc_name, cls, pid = owner()
         out.write(json.dumps({"t": time.time(), "seq": u32.GetClipboardSequenceNumber(), "owner": proc_name,
-                              "owner_class": cls, "formats": [fmt_name(arr[i]) for i in range(n.value)]}) + "\n")
+                              "owner_pid": pid, "owner_class": cls,
+                              "formats": [fmt_name(arr[i]) for i in range(n.value)]}) + "\n")
         return 0
     return u32.DefWindowProcW(hwnd, msg, wp, lp)
 

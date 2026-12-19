@@ -7,6 +7,9 @@ Each case copies on the host clipboard N times, with a different content each ti
 
   python dup_e2e.py            log in to 127.0.0.1:21118 (password in RD_PW) and run every case
   python dup_e2e.py baseline   the same writers with no RustDesk running: changes and writer errors only
+  python dup_e2e.py controller <cbmon of the host session>
+                               a RustDesk controller in this session is connected to a host in another
+                               session (own clipboard): its sends are the host's writes there
 """
 import collections
 import hashlib
@@ -41,6 +44,7 @@ def direct_text(seed):
 CASES = [
     ("winforms-image-64x32", 10, lambda i: ps("image", 64, 32, i)),
     ("winforms-image-1920x1080", 5, lambda i: ps("image", 1920, 1080, i)),
+    ("winforms-image-3840x2160", 3, lambda i: ps("image", 3840, 2160, i)),
     ("winforms-text", 10, lambda i: ps("text", 0, 0, i)),
     ("set-clipboard-text", 5, lambda i: ps("settext", 0, 0, i)),
     ("direct-dib", 5, lambda i: exp.place("dibrgb")),
@@ -57,9 +61,9 @@ def clip_summary(c):
     return f"{name}{size} {hashlib.sha256(content).hexdigest()[:10]}"
 
 
-def changes(t0, t1):
+def changes(t0, t1, path=MON):
     out = []
-    with open(MON, encoding="utf-8") as f:
+    with open(path, encoding="utf-8") as f:
         for line in f:
             e = json.loads(line)
             if "seq" in e and t0 <= e["t"] <= t1:
@@ -68,13 +72,15 @@ def changes(t0, t1):
 
 
 def main():
-    baseline = len(sys.argv) > 1 and sys.argv[1] == "baseline"
+    mode = sys.argv[1] if len(sys.argv) > 1 else "session"
+    baseline = mode == "baseline"
+    host_mon = sys.argv[2] if mode == "controller" else None
     if os.path.exists(MON):
         os.remove(MON)
     mon = subprocess.Popen([sys.executable, os.path.join(HERE, "cbmon.py"), MON])
     time.sleep(2)
     conn = None
-    if not baseline:
+    if mode == "session":
         conn = Conn(21118)
         status = login(conn)
         if status != "ok":
@@ -104,6 +110,12 @@ def main():
             if conn:
                 row["sends"] = len(conn.clips)
                 row["received"] = [[clip_summary(c) for c in m] for m in conn.clips]
+            if host_mon:
+                # Every clipboard write in the host session is the host applying one controller send.
+                hw = changes(t0, t1, host_mon)
+                row["sends"] = sum(e["owner"] == "rustdesk.exe" for e in hw)
+                row["host_session_changes"] = [(e["owner"], e["formats"]) for e in hw]
+                row["writes_here_by_rustdesk"] = sum(e["owner"] == "rustdesk.exe" for e in ch)
             rows.append(row)
         summary = {
             "changes_per_copy": dict(collections.Counter(r["changes"] for r in rows)),
@@ -113,11 +125,15 @@ def main():
             summary["sends_per_copy"] = dict(collections.Counter(r["sends"] for r in rows))
             summary["repeated_sends_identical"] = sum(
                 1 for r in rows if r["sends"] > 1 and all(m == r["received"][0] for m in r["received"]))
+        if host_mon:
+            summary["controller_sends_per_copy"] = dict(collections.Counter(r["sends"] for r in rows))
+            summary["other_writers_in_host_session"] = sorted({o for r in rows for o, _ in r["host_session_changes"]
+                                                               if o != "rustdesk.exe"}, key=str)
         gaps = [g for r in rows for g in r["change_gaps_ms"]]
         if gaps:
             summary["change_gap_ms_max"] = max(gaps)
         report[name] = {"summary": summary, "rows": rows}
-        print(f"{'baseline' if baseline else 'session'} {name}: " + json.dumps(summary), flush=True)
+        print(f"{mode} {name}: " + json.dumps(summary), flush=True)
     mon.kill()
     print(json.dumps(report, indent=1))
     return 0

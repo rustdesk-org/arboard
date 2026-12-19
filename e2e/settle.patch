@@ -1,0 +1,87 @@
+diff --git a/src/client.rs b/src/client.rs
+index ffb56cf83..833cc57bf 100644
+--- a/src/client.rs
++++ b/src/client.rs
+@@ -1951,12 +1951,22 @@ impl Client {
+             };
+ 
+             tx_started.send(()).ok();
++            #[cfg(target_os = "windows")]
++            let mut last_read = 0;
+             loop {
+                 if !CLIPBOARD_STATE.lock().unwrap().running {
+                     break;
+                 }
+                 match rx_cb_result.recv_timeout(Duration::from_millis(CLIPBOARD_INTERVAL)) {
+                     Ok(ClipboardEvent::Changed) => {
++                        #[cfg(target_os = "windows")]
++                        {
++                            let Some(seq) = crate::clipboard::settled_clipboard_seq(last_read)
++                            else {
++                                continue;
++                            };
++                            last_read = seq;
++                        }
+                         handler.check_clipboard(true);
+                     }
+                     #[cfg(all(target_os = "linux", feature = "unix-file-copy-paste"))]
+diff --git a/src/clipboard.rs b/src/clipboard.rs
+index 3c284b80e..c876fe72e 100644
+--- a/src/clipboard.rs
++++ b/src/clipboard.rs
+@@ -81,6 +81,28 @@ pub fn check_clipboard(
+     Some(msg)
+ }
+ 
++/// Apps that copy through OLE, such as WinForms `Clipboard.SetImage` and PowerShell
++/// `Set-Clipboard`, change the clipboard two or three times per copy: `OleSetClipboard` offers
++/// the formats, then `OleFlushClipboard` renders them. Reading at every change sends the copy
++/// more than once, and opening the clipboard before the app has flushed makes its copy fail
++/// ("Requested Clipboard operation did not succeed").
++///
++/// Returns the clipboard sequence number to read at, or `None` to skip this change: `last_read`
++/// was already read, or the clipboard changed again within `CLIPBOARD_SETTLE`, and the change
++/// notification for that change will read it.
++#[cfg(target_os = "windows")]
++pub fn settled_clipboard_seq(last_read: u32) -> Option<u32> {
++    const CLIPBOARD_SETTLE: Duration = Duration::from_millis(200);
++    use winapi::um::winuser::GetClipboardSequenceNumber;
++    // 0 means the sequence number is not available; read every change then.
++    let seq = unsafe { GetClipboardSequenceNumber() };
++    if seq != 0 && seq == last_read {
++        return None;
++    }
++    std::thread::sleep(CLIPBOARD_SETTLE);
++    (unsafe { GetClipboardSequenceNumber() } == seq).then_some(seq)
++}
++
+ #[cfg(target_os = "linux")]
+ pub fn peek_clipboard(
+     ctx: &mut Option<ClipboardContext>,
+diff --git a/src/server/clipboard_service.rs b/src/server/clipboard_service.rs
+index c331cd52f..9eb414097 100644
+--- a/src/server/clipboard_service.rs
++++ b/src/server/clipboard_service.rs
+@@ -76,6 +76,8 @@ fn run(sp: EmptyExtraFieldService) -> ResultType<()> {
+         #[cfg(target_os = "windows")]
+         rt: None,
+     };
++    #[cfg(target_os = "windows")]
++    let mut last_read = 0;
+ 
+     while sp.ok() {
+         match rx_cb_result.recv_timeout(Duration::from_millis(INTERVAL)) {
+@@ -85,6 +87,13 @@ fn run(sp: EmptyExtraFieldService) -> ResultType<()> {
+                     handler.check_clipboard_file();
+                     continue;
+                 }
++                #[cfg(target_os = "windows")]
++                {
++                    let Some(seq) = crate::clipboard::settled_clipboard_seq(last_read) else {
++                        continue;
++                    };
++                    last_read = seq;
++                }
+                 if let Some(msg) = handler.get_clipboard_msg() {
+                     sp.send(msg);
+                 }
