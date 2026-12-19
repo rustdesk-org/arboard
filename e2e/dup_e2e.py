@@ -61,6 +61,9 @@ def clip_summary(c):
     return f"{name}{size} {hashlib.sha256(content).hexdigest()[:10]}"
 
 
+MARK = "dyn.com.rustdesk.owner"
+
+
 def changes(t0, t1, path=MON):
     out = []
     with open(path, encoding="utf-8") as f:
@@ -74,7 +77,7 @@ def changes(t0, t1, path=MON):
 def main():
     mode = sys.argv[1] if len(sys.argv) > 1 else "session"
     baseline = mode == "baseline"
-    host_mon = sys.argv[2] if mode == "controller" else None
+    host_mon = sys.argv[2] if mode.startswith("controller") else None
     if os.path.exists(MON):
         os.remove(MON)
     mon = subprocess.Popen([sys.executable, os.path.join(HERE, "cbmon.py"), MON])
@@ -111,11 +114,13 @@ def main():
                 row["sends"] = len(conn.clips)
                 row["received"] = [[clip_summary(c) for c in m] for m in conn.clips]
             if host_mon:
-                # Every clipboard write in the host session is the host applying one controller send.
+                # RustDesk marks what it writes with its owner format; each such write in the host
+                # session is the host applying one controller send.
                 hw = changes(t0, t1, host_mon)
-                row["sends"] = sum(e["owner"] == "rustdesk.exe" for e in hw)
+                row["sends"] = sum(MARK in e["formats"] for e in hw)
                 row["host_session_changes"] = [(e["owner"], e["formats"]) for e in hw]
-                row["writes_here_by_rustdesk"] = sum(e["owner"] == "rustdesk.exe" for e in ch)
+                row["writes_here_by_rustdesk"] = sum(MARK in e["formats"] for e in ch)
+                row["rdp_writes"] = sum(e["owner"] in ("mstsc.exe", "rdpclip.exe") for e in ch + hw)
             rows.append(row)
         summary = {
             "changes_per_copy": dict(collections.Counter(r["changes"] for r in rows)),
@@ -127,8 +132,9 @@ def main():
                 1 for r in rows if r["sends"] > 1 and all(m == r["received"][0] for m in r["received"]))
         if host_mon:
             summary["controller_sends_per_copy"] = dict(collections.Counter(r["sends"] for r in rows))
-            summary["other_writers_in_host_session"] = sorted({o for r in rows for o, _ in r["host_session_changes"]
-                                                               if o != "rustdesk.exe"}, key=str)
+            summary["other_writers_in_host_session"] = sorted({o for r in rows for o, f in r["host_session_changes"]
+                                                               if MARK not in f}, key=str)
+            summary["rdp_writes"] = sum(r["rdp_writes"] for r in rows)
         gaps = [g for r in rows for g in r["change_gaps_ms"]]
         if gaps:
             summary["change_gap_ms_max"] = max(gaps)

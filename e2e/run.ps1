@@ -56,6 +56,7 @@ foreach ($k in 'AllowSavedCredentialsWhenNTLMOnly', 'AllowSavedCredentials') {
 }
 Set-ItemProperty $cd ConcatenateDefaults_AllowSavedNTLMOnly 1
 Set-ItemProperty $cd ConcatenateDefaults_AllowSaved 1
+Set-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' fDisableClip 1
 $tsc = 'HKCU:\Software\Microsoft\Terminal Server Client'
 New-Item -Force $tsc | Out-Null
 Set-ItemProperty $tsc AuthenticationLevelOverride 0
@@ -67,7 +68,11 @@ Add-LocalGroupMember -Group 'Remote Desktop Users' -Member $user
 Add-LocalGroupMember -Group Administrators -Member $user
 $account = "$env:COMPUTERNAME\$user"
 cmdkey "/generic:TERMSRV/127.0.0.2" "/user:$account" "/pass:$upw" | Out-Null
-$mstsc = Start-Process mstsc.exe -ArgumentList '/v:127.0.0.2 /w:1024 /h:768' -PassThru
+# No clipboard redirection: rdpclip and mstsc would otherwise copy each session's clipboard into
+# the other one.
+$rdp = "$env:RUNNER_TEMP\host.rdp"
+[IO.File]::WriteAllText($rdp, "full address:s:127.0.0.2`r`nredirectclipboard:i:0`r`ndesktopwidth:i:1024`r`ndesktopheight:i:768`r`nprompt for credentials:i:0`r`nauthentication level:i:0`r`n", $utf8)
+$mstsc = Start-Process mstsc.exe -ArgumentList $rdp -PassThru
 $sid = $null
 $deadline = (Get-Date).AddSeconds(120)
 while (-not $sid -and (Get-Date) -lt $deadline) {
@@ -78,6 +83,7 @@ while (-not $sid -and (Get-Date) -lt $deadline) {
 Write-Output "host session: $sid (runner session $((Get-Process -Id $PID).SessionId))"
 if (-not $sid) { (query session 2>&1) | ForEach-Object { Write-Output $_ }; exit 1 }
 Start-Sleep 5
+Get-Process rdpclip -ErrorAction SilentlyContinue | ForEach-Object { Write-Output "rdpclip pid=$($_.Id) session=$($_.SessionId), stopping it"; $_ | Stop-Process -Force }
 $share = 'C:\e2e'
 New-Item -ItemType Directory -Force "$share\rd" | Out-Null
 icacls $share /grant '*S-1-1-0:(OI)(CI)M' | Out-Null
@@ -93,6 +99,10 @@ Start-ScheduledTask -TaskName 'e2e-host'
 if (-not (Wait-Listen)) { Write-Output 'host in the second session did not open the direct access port'; exit 1 }
 Get-CimInstance Win32_Process -Filter "Name='rustdesk.exe' OR Name='python.exe'" | ForEach-Object { "  $($_.Name) pid=$($_.ProcessId) session=$($_.SessionId) $($_.CommandLine -replace [regex]::Escape($env:RD_PW), '***')" }
 Start-Sleep 5
+Write-Output '== controller side, no controller yet: the same copies here with mstsc and the host running'
+$out = python e2e\dup_e2e.py controller-baseline "$share\cbmon-host.jsonl"
+$out | ForEach-Object { Write-Output $_ }
+$all += $out
 $ctl = Start-Process $Exe -ArgumentList '--connect', '127.0.0.1', $env:RD_PW -PassThru
 $deadline = (Get-Date).AddSeconds(90)
 $up = $false
@@ -107,7 +117,7 @@ $out | ForEach-Object { Write-Output $_ }
 $all += $out
 Write-Output "controller still running: $(-not $ctl.HasExited)"
 
-@("### $Variant", '```') + ($all | Where-Object { $_ -match '^(baseline|session|controller) ' }) + @('```') |
+@("### $Variant", '```') + ($all | Where-Object { $_ -match '^(baseline|session|controller|controller-baseline) ' }) + @('```') |
     Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
 foreach ($d in "$env:APPDATA\RustDesk\log", "C:\Users\$user\AppData\Roaming\RustDesk\log") {
     Get-ChildItem -Recurse $d -Filter *.log -ErrorAction SilentlyContinue | ForEach-Object {
