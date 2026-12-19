@@ -1,0 +1,94 @@
+From ce813b91cef7d89133e372e79a416ac92283a63d Mon Sep 17 00:00:00 2001
+From: RustDesk <71636191+rustdesk@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 23:49:39 +0800
+Subject: [PATCH] fix(windows): check a DIBV5's declared size against the
+ clipboard data
+
+read_cf_dibv5 passed the header and a pointer into the clipboard data to
+CreateDIBitmap without checking that the data holds what the header
+declares. A CF_DIBV5 whose header describes more pixel rows, a larger
+colour table or a pixel offset past the end made Windows read past the
+copied buffer. Clipboard data comes from any process on the machine
+(see the remarks of GetClipboardData), so return an error instead.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01JAxkkkfvhEPKVg85ZHovfs
+---
+ src/platform/windows.rs | 49 +++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 49 insertions(+)
+
+diff --git a/src/platform/windows.rs b/src/platform/windows.rs
+index 0def864..419b6fe 100644
+--- a/src/platform/windows.rs
++++ b/src/platform/windows.rs
+@@ -232,6 +232,12 @@ mod image_data {
+ 			header_size as isize
+ 		};
+ 
++		if !dibv5_holds_declared_data(header, pixel_data_start, dibv5.len()) {
++			return Err(Error::unknown(
++				"When reading the DIBV5 data, its header described more data than the clipboard held.",
++			));
++		}
++
+ 		unsafe {
+ 			let image_bytes = dibv5.as_ptr().offset(pixel_data_start) as *const _;
+ 			let hdc = get_screen_device_context()?;
+@@ -282,6 +288,40 @@ mod image_data {
+ 		}
+ 	}
+ 
++	/// Whether `len` bytes hold everything `CreateDIBitmap` reads for `header`: the header with its
++	/// colour table, and the pixel rows from `pixel_data_start`. Clipboard data comes from other
++	/// processes, and Windows does not check it against its header.
++	fn dibv5_holds_declared_data(
++		header: &BITMAPV5HEADER,
++		pixel_data_start: isize,
++		len: usize,
++	) -> bool {
++		let bit_count = usize::from(header.bV5BitCount);
++		let colors = match header.bV5ClrUsed as usize {
++			0 if bit_count <= 8 => 1 << bit_count,
++			n => n,
++		};
++		let info_len = colors
++			.checked_mul(size_of::<RGBQUAD>())
++			.and_then(|n| n.checked_add(header.bV5Size as usize));
++		let pixels_len = match header.bV5Compression {
++			BI_RGB | BI_BITFIELDS => {
++				// Each row of a DIB is padded out to a 4-byte boundary.
++				let row_bits = (header.bV5Width.unsigned_abs() as usize).checked_mul(bit_count);
++				let stride =
++					row_bits.and_then(|bits| bits.checked_add(31)).map(|bits| bits / 32 * 4);
++				stride
++					.and_then(|stride| stride.checked_mul(header.bV5Height.unsigned_abs() as usize))
++			}
++			_ => Some(header.bV5SizeImage as usize),
++		};
++		let pixels_end = usize::try_from(pixel_data_start)
++			.ok()
++			.zip(pixels_len)
++			.and_then(|(start, pixels_len)| start.checked_add(pixels_len));
++		matches!((info_len, pixels_end), (Some(info_len), Some(end)) if info_len <= len && end <= len)
++	}
++
+ 	#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+ 	enum Dibv5AlphaFormat {
+ 		Present,
+@@ -1287,4 +1327,13 @@ mod tests {
+ 		assert_eq!(image.height, 1);
+ 		assert_eq!(image.bytes.as_ref(), &[255, 0, 0, 0, 0, 255, 0, 0]);
+ 	}
++
++	#[test]
++	fn read_cf_dibv5_rejects_fewer_pixels_than_the_header_declares() {
++		let mut data = dibv5_test_data(2, 2, BI_BITFIELDS, 0xff000000, &[0x80; 16]);
++		// Drop the last row; the header still says 2x2.
++		data.truncate(data.len() - 8);
++
++		assert!(read_cf_dibv5(&data).is_err());
++	}
+ }
+-- 
+2.50.1 (Apple Git-155)
+

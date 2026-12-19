@@ -1,0 +1,128 @@
+name: clip-dup-bounds-e2e
+on:
+  push:
+    branches: [test/clip-dup-bounds-e2e]
+permissions:
+  contents: read
+env:
+  ARBOARD_MASTER: 417cc6cdc3f559e7fdbe342c474bde61ec53ec2b
+  RUSTDESK_REF: 7c6e7b8af8c19b681abe171e0240f6c31f61deed
+  LLVM_VERSION: "15.0.6"
+  VCPKG_COMMIT_ID: "9e593bb18ea69cc5095e012465dcd675a822ed0d"
+jobs:
+  unit:
+    name: unit ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025, windows-11-arm]
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          path: h
+          persist-credentials: false
+      - name: DIBV5 tests with the bounds check and without it
+        shell: bash
+        run: |
+          echo "Runner image: $ImageOS $ImageVersion"
+          powershell -NoProfile -Command "(Get-CimInstance Win32_OperatingSystem).Caption + ' ' + (Get-CimInstance Win32_OperatingSystem).BuildNumber"
+          rustc -V
+          git clone -q https://github.com/rustdesk-org/arboard.git ../fix
+          git -C ../fix checkout -q $ARBOARD_MASTER
+          git -C ../fix -c user.name=e2e -c user.email=e2e@localhost am -q "$GITHUB_WORKSPACE/h/e2e/bounds.patch"
+          git -C ../fix log --oneline -2
+          git -C ../fix worktree add -q --detach ../nofix HEAD
+          python h/e2e/nofix.py ../nofix/src/platform/windows.rs
+          git -C ../nofix diff --stat
+          targets="$(rustc -vV | sed -n 's/^host: //p')"
+          case "$targets" in x86_64*) rustup target add i686-pc-windows-msvc >/dev/null 2>&1 && targets="$targets i686-pc-windows-msvc" ;; esac
+          for target in $targets; do
+            for t in fix nofix; do
+              echo "== $t, $target"
+              (cd ../$t && CARGO_TARGET_DIR=target cargo test -q --lib --target $target platform::windows::tests -- --test-threads=1 2>&1 | grep -E "^test |test result|panicked|error") || true
+            done
+          done
+
+  session:
+    name: session ${{ matrix.variant }}
+    runs-on: windows-2022
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [master, bounds]
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          repository: rustdesk/rustdesk
+          ref: ${{ env.RUSTDESK_REF }}
+          persist-credentials: false
+          submodules: recursive
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          path: h
+          persist-credentials: false
+      - name: arboard ${{ matrix.variant }}
+        shell: bash
+        run: |
+          git clone -q https://github.com/rustdesk-org/arboard.git ../arb
+          git -C ../arb checkout -q $ARBOARD_MASTER
+          if [ "${{ matrix.variant }}" = bounds ]; then
+            git -C ../arb -c user.name=e2e -c user.email=e2e@localhost am -q "$PWD/h/e2e/bounds.patch"
+          fi
+          echo "arboard $(git -C ../arb log --oneline -1), windows.rs blob $(git -C ../arb hash-object src/platform/windows.rs)"
+          printf '\n[patch."https://github.com/rustdesk-org/arboard"]\narboard = { path = "../arb" }\n' >> Cargo.toml
+          echo "RustDesk $(git rev-parse --short HEAD), runner image: $ImageOS $ImageVersion"
+      - name: Install LLVM and Clang
+        uses: rustdesk-org/install-llvm-action-32bit@6aa7d9ad3df84dff01cd4596dd0fc880a7f47fce
+        with:
+          version: ${{ env.LLVM_VERSION }}
+      - name: Install Rust toolchain
+        shell: bash
+        run: |
+          rustup toolchain install nightly-2023-10-13-i686-pc-windows-msvc \
+            --target i686-pc-windows-msvc --component rustfmt \
+            --profile minimal --no-self-update --force-non-host
+          rustup default nightly-2023-10-13-i686-pc-windows-msvc --force-non-host
+      - uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2 # v11
+        with:
+          vcpkgDirectory: C:\vcpkg
+          vcpkgGitCommitId: ${{ env.VCPKG_COMMIT_ID }}
+      - name: Restore vcpkg binary cache
+        id: vcpkg-cache
+        uses: ./.github/actions/vcpkg-cache-restore
+        with:
+          name: i686-pc-windows-msvc
+      - name: Install vcpkg dependencies
+        env:
+          VCPKG_BINARY_SOURCES: ${{ steps.vcpkg-cache.outputs.binary-sources }}
+          VCPKG_DEFAULT_HOST_TRIPLET: x86-windows-static
+        shell: bash
+        run: $VCPKG_ROOT/vcpkg install --triplet x86-windows-static --x-install-root="$VCPKG_ROOT/installed"
+      - name: Build rustdesk (Sciter x86, release features)
+        shell: bash
+        run: |
+          python3 res/inline-sciter.py
+          sed -i 's/branch = "dyn"/branch = "dyn_x86"/g' ./Cargo.toml
+          cargo update -p sciter-rs --precise 674e07d3066ca9a92ced3816203ab6b652629d1e
+          cargo build --features inline,vram,hwcodec --release --bins
+          grep -A2 'name = "arboard"' Cargo.lock
+          mkdir -p Release
+          mv target/release/rustdesk.exe Release/
+          curl -LJ -o Release/sciter.dll https://github.com/c-smile/sciter-sdk/raw/f33df075d9eb2f8d252cb88f1b2c8096e56197ed/bin.win/x32/sciter.dll
+          echo "285f3e6a051a7c61845cd7e4d2120781b6bdf411239f70a85c65b38a52d38f28  Release/sciter.dll" | sha256sum -c -
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.12'
+      - name: Python packages and message_pb2
+        shell: bash
+        run: |
+          python -m pip install -q zstandard==0.23.0 protobuf==5.29.3 grpcio-tools==1.71.0 "numpy>=2.3,<2.4" "pillow>=11.1,<12" playwright==1.49.1
+          python -m grpc_tools.protoc -I libs/base/protos --python_out h/e2e libs/base/protos/message.proto
+          echo "Chrome $(powershell -NoProfile -Command "(Get-Item 'C:\Program Files\Google\Chrome\Application\chrome.exe').VersionInfo.ProductVersion")"
+      - name: Session e2e (${{ matrix.variant }})
+        shell: powershell
+        working-directory: h
+        run: .\e2e\run.ps1 -Exe "$env:GITHUB_WORKSPACE\Release\rustdesk.exe" -Variant ${{ matrix.variant }}
