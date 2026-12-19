@@ -6,6 +6,7 @@ Each case copies on the host clipboard N times, with a different content each ti
 - whether the writer reported an error.
 
   python dup_e2e.py            log in to 127.0.0.1:21118 (password in RD_PW) and run every case
+  python dup_e2e.py service    the same, against an installed host (--service as SYSTEM)
   python dup_e2e.py baseline   the same writers with no RustDesk running: changes and writer errors only
   python dup_e2e.py controller <cbmon of the host session>
                                a RustDesk controller in this session is connected to a host in another
@@ -91,7 +92,7 @@ def main():
     mon = subprocess.Popen([sys.executable, os.path.join(HERE, "cbmon.py"), MON])
     time.sleep(2)
     conn = None
-    if mode == "session":
+    if mode in ("session", "service"):
         conn = Conn(21118)
         status = login(conn)
         if status != "ok":

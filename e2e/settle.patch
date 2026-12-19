@@ -26,10 +26,10 @@ index ffb56cf83..833cc57bf 100644
                      }
                      #[cfg(all(target_os = "linux", feature = "unix-file-copy-paste"))]
 diff --git a/src/clipboard.rs b/src/clipboard.rs
-index 3c284b80e..e2e5fac95 100644
+index 3c284b80e..4d2407b3c 100644
 --- a/src/clipboard.rs
 +++ b/src/clipboard.rs
-@@ -81,6 +81,43 @@ pub fn check_clipboard(
+@@ -81,6 +81,55 @@ pub fn check_clipboard(
      Some(msg)
  }
  
@@ -39,23 +39,35 @@ index 3c284b80e..e2e5fac95 100644
 +/// more than once, and opening the clipboard before the app has flushed makes its copy fail
 +/// ("Requested Clipboard operation did not succeed").
 +///
-+/// Returns the clipboard sequence number to read at, or `None` to skip this change: `last_read`
-+/// was already read, or OLE owns the clipboard and it changed again within `CLIPBOARD_SETTLE`, and
-+/// the change notification for that change will read it. Other writers are read at once.
++/// Returns the clipboard sequence number to read at, or `None` if `last_read` already read it.
++/// While OLE owns the clipboard, this waits until the clipboard has not changed for
++/// `CLIPBOARD_SETTLE`, at most `MAX_WAIT`; any other owner is read at once, as before.
 +#[cfg(target_os = "windows")]
 +pub fn settled_clipboard_seq(last_read: u32) -> Option<u32> {
 +    const CLIPBOARD_SETTLE: Duration = Duration::from_millis(200);
++    const POLL: Duration = Duration::from_millis(20);
++    const MAX_WAIT: Duration = Duration::from_secs(2);
++    use std::time::Instant;
 +    use winapi::um::winuser::GetClipboardSequenceNumber;
 +    // 0 means the sequence number is not available; read every change then.
-+    let seq = unsafe { GetClipboardSequenceNumber() };
++    let mut seq = unsafe { GetClipboardSequenceNumber() };
 +    if seq != 0 && seq == last_read {
 +        return None;
 +    }
-+    if !is_ole_clipboard_owner() {
-+        return Some(seq);
++    let start = Instant::now();
++    let mut changed_at = start;
++    while is_ole_clipboard_owner()
++        && changed_at.elapsed() < CLIPBOARD_SETTLE
++        && start.elapsed() < MAX_WAIT
++    {
++        std::thread::sleep(POLL);
++        let now = unsafe { GetClipboardSequenceNumber() };
++        if now != seq {
++            seq = now;
++            changed_at = Instant::now();
++        }
 +    }
-+    std::thread::sleep(CLIPBOARD_SETTLE);
-+    (unsafe { GetClipboardSequenceNumber() } == seq).then_some(seq)
++    Some(seq)
 +}
 +
 +#[cfg(target_os = "windows")]

@@ -44,6 +44,23 @@ Write-Output "server still running: $(-not $server.HasExited)"
 Get-Process rustdesk -ErrorAction SilentlyContinue | Stop-Process -Force
 Start-Sleep 3
 
+Write-Output '== installed host: --service as SYSTEM runs --server in this session, reads go through the CM'
+$sysroot = 'C:\Windows\ServiceProfiles\LocalService\AppData\Roaming\RustDesk'
+Write-Config "$sysroot\config"
+sc.exe create RustDeskE2E binPath= "`"$Exe`" --service" start= demand | Out-Null
+sc.exe start RustDeskE2E | Out-Null
+if (-not (Wait-Listen)) { Write-Output 'service did not open the direct access port'; exit 1 }
+Start-Sleep 5
+$out = python e2e\dup_e2e.py service
+$out | ForEach-Object { Write-Output $_ }
+$all += $out
+Get-CimInstance Win32_Process -Filter "Name='rustdesk.exe'" | ForEach-Object { "  rustdesk.exe pid=$($_.ProcessId) session=$($_.SessionId) $($_.CommandLine -replace [regex]::Escape($env:RD_PW), '***')" }
+sc.exe stop RustDeskE2E | Out-Null
+Start-Sleep 3
+Get-Process rustdesk -ErrorAction SilentlyContinue | Stop-Process -Force
+sc.exe delete RustDeskE2E | Out-Null
+Start-Sleep 3
+
 Write-Output '== controller side: host in a second session over loopback RDP, RustDesk controller here'
 $ts = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services'
 New-Item -Force $ts | Out-Null
@@ -117,9 +134,9 @@ $out | ForEach-Object { Write-Output $_ }
 $all += $out
 Write-Output "controller still running: $(-not $ctl.HasExited)"
 
-@("### $Variant", '```') + ($all | Where-Object { $_ -match '^(baseline|session|controller|controller-baseline) ' }) + @('```') |
+@("### $Variant", '```') + ($all | Where-Object { $_ -match '^(baseline|session|service|controller|controller-baseline) ' }) + @('```') |
     Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
-foreach ($d in "$env:APPDATA\RustDesk\log", "C:\Users\$user\AppData\Roaming\RustDesk\log") {
+foreach ($d in "$env:APPDATA\RustDesk\log", "$sysroot\log", "C:\Users\$user\AppData\Roaming\RustDesk\log") {
     Get-ChildItem -Recurse $d -Filter *.log -ErrorAction SilentlyContinue | ForEach-Object {
         "== $($_.FullName -replace [regex]::Escape($user), 'HOSTUSER')"
         Select-String -Path $_.FullName -Pattern 'clipboard|arboard' | Select-Object -Last 30 | ForEach-Object { $_.Line }
