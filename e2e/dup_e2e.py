@@ -41,6 +41,13 @@ def direct_text(seed):
     return f"placed={exp.place_global(13, data)}"
 
 
+def direct_text_then_restore(seed):
+    # A text expander or macro: put text on the clipboard, paste it, put the old content back.
+    a = direct_text(f"{seed} macro")
+    time.sleep(0.1)
+    return f"{a} {direct_text(f'{seed} restored')}"
+
+
 CASES = [
     ("winforms-image-64x32", 10, lambda i: ps("image", 64, 32, i)),
     ("winforms-image-1920x1080", 5, lambda i: ps("image", 1920, 1080, i)),
@@ -49,6 +56,7 @@ CASES = [
     ("set-clipboard-text", 5, lambda i: ps("settext", 0, 0, i)),
     ("direct-dib", 5, lambda i: exp.place("dibrgb")),
     ("direct-text", 5, direct_text),
+    ("direct-text-then-restore", 5, direct_text_then_restore),
 ]
 
 
@@ -128,6 +136,8 @@ def main():
         }
         if conn:
             summary["sends_per_copy"] = dict(collections.Counter(r["sends"] for r in rows))
+            summary["distinct_sends_per_copy"] = dict(collections.Counter(
+                len({json.dumps(m) for m in r["received"]}) for r in rows))
             summary["repeated_sends_identical"] = sum(
                 1 for r in rows if r["sends"] > 1 and all(m == r["received"][0] for m in r["received"]))
         if host_mon:

@@ -6,7 +6,7 @@ permissions:
   contents: read
 env:
   ARBOARD_MASTER: 417cc6cdc3f559e7fdbe342c474bde61ec53ec2b
-  RUSTDESK_REF: 6bed301dde9bdec941fe68bd8b8ddb76d6811a72
+  RUSTDESK_REF: 7e4f03952b6a94a96690de212b2e7c5411bd232f
   LLVM_VERSION: "15.0.6"
   VCPKG_COMMIT_ID: "9e593bb18ea69cc5095e012465dcd675a822ed0d"
 jobs:
