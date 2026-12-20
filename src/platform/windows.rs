@@ -1495,6 +1495,71 @@ mod tests {
 	}
 
 	#[test]
+	#[ignore = "uses the system clipboard; run with `cargo test --lib -- --ignored`"]
+	fn reading_a_bitmap_image_keeps_cf_dib_intact() {
+		use clipboard_win::{formats::CF_DIB, raw};
+		use windows_sys::Win32::Graphics::Gdi::BITMAPINFOHEADER;
+
+		const WIDTH: i32 = 4;
+		const HEIGHT: i32 = 2;
+		let pixels: Vec<u8> =
+			(0..(WIDTH * HEIGHT) as u8).flat_map(|i| [i * 30, 0x80, 0xff - i * 30, 0]).collect();
+		let header = BITMAPINFOHEADER {
+			biSize: size_of::<BITMAPINFOHEADER>() as u32,
+			biWidth: WIDTH,
+			biHeight: HEIGHT,
+			biPlanes: 1,
+			biBitCount: 32,
+			biCompression: BI_RGB as u32,
+			biSizeImage: pixels.len() as u32,
+			biXPelsPerMeter: 0,
+			biYPelsPerMeter: 0,
+			biClrUsed: 0,
+			biClrImportant: 0,
+		};
+		let header_bytes = unsafe {
+			std::slice::from_raw_parts(
+				(&header as *const BITMAPINFOHEADER) as *const u8,
+				size_of::<BITMAPINFOHEADER>(),
+			)
+		};
+		// `set_bitmap` takes a BMP file: "BM", file size, 4 reserved bytes, pixel offset.
+		let offset = 14 + header_bytes.len();
+		let mut bmp = b"BM".to_vec();
+		bmp.extend_from_slice(&((offset + pixels.len()) as u32).to_le_bytes());
+		bmp.extend_from_slice(&[0; 4]);
+		bmp.extend_from_slice(&(offset as u32).to_le_bytes());
+		bmp.extend_from_slice(header_bytes);
+		bmp.extend_from_slice(&pixels);
+
+		// Only CF_BITMAP, as PrtSc leaves the clipboard.
+		{
+			let _clipboard = clipboard_win::Clipboard::new_attempts(10).unwrap();
+			raw::empty().unwrap();
+			raw::set_bitmap(&bmp).unwrap();
+		}
+
+		crate::Clipboard::new().unwrap().get_image().unwrap();
+
+		let mut dib = Vec::new();
+		{
+			let _clipboard = clipboard_win::Clipboard::new_attempts(10).unwrap();
+			raw::get_vec(CF_DIB, &mut dib).unwrap();
+		}
+		assert!(dib.len() >= size_of::<BITMAPINFOHEADER>());
+		let dib_header: BITMAPINFOHEADER =
+			unsafe { std::ptr::read_unaligned(dib.as_ptr() as *const BITMAPINFOHEADER) };
+		assert_eq!(
+			(dib_header.biWidth, dib_header.biHeight, dib_header.biBitCount),
+			(WIDTH, HEIGHT, 32)
+		);
+		let masks = if dib_header.biCompression == BI_BITFIELDS as u32 { 12 } else { 0 };
+		let start = dib_header.biSize as usize + masks;
+		let rgb = |px: &[u8]| px.chunks(4).map(|p| [p[0], p[1], p[2]]).collect::<Vec<_>>();
+		assert_eq!(rgb(&dib[start..start + pixels.len()]), rgb(&pixels));
+	}
+
+	#[test]
 	fn png_uses_the_formats_windows_apps_read() {
 		use image::ImageEncoder;
 
@@ -1578,70 +1643,5 @@ mod tests {
 			),
 			"expected only the RGBA, got {got:?}"
 		);
-	}
-
-	#[test]
-	#[ignore = "uses the system clipboard; run with `cargo test --lib -- --ignored`"]
-	fn reading_a_bitmap_image_keeps_cf_dib_intact() {
-		use clipboard_win::{formats::CF_DIB, raw};
-		use windows_sys::Win32::Graphics::Gdi::BITMAPINFOHEADER;
-
-		const WIDTH: i32 = 4;
-		const HEIGHT: i32 = 2;
-		let pixels: Vec<u8> =
-			(0..(WIDTH * HEIGHT) as u8).flat_map(|i| [i * 30, 0x80, 0xff - i * 30, 0]).collect();
-		let header = BITMAPINFOHEADER {
-			biSize: size_of::<BITMAPINFOHEADER>() as u32,
-			biWidth: WIDTH,
-			biHeight: HEIGHT,
-			biPlanes: 1,
-			biBitCount: 32,
-			biCompression: BI_RGB as u32,
-			biSizeImage: pixels.len() as u32,
-			biXPelsPerMeter: 0,
-			biYPelsPerMeter: 0,
-			biClrUsed: 0,
-			biClrImportant: 0,
-		};
-		let header_bytes = unsafe {
-			std::slice::from_raw_parts(
-				(&header as *const BITMAPINFOHEADER) as *const u8,
-				size_of::<BITMAPINFOHEADER>(),
-			)
-		};
-		// `set_bitmap` takes a BMP file: "BM", file size, 4 reserved bytes, pixel offset.
-		let offset = 14 + header_bytes.len();
-		let mut bmp = b"BM".to_vec();
-		bmp.extend_from_slice(&((offset + pixels.len()) as u32).to_le_bytes());
-		bmp.extend_from_slice(&[0; 4]);
-		bmp.extend_from_slice(&(offset as u32).to_le_bytes());
-		bmp.extend_from_slice(header_bytes);
-		bmp.extend_from_slice(&pixels);
-
-		// Only CF_BITMAP, as PrtSc leaves the clipboard.
-		{
-			let _clipboard = clipboard_win::Clipboard::new_attempts(10).unwrap();
-			raw::empty().unwrap();
-			raw::set_bitmap(&bmp).unwrap();
-		}
-
-		crate::Clipboard::new().unwrap().get_image().unwrap();
-
-		let mut dib = Vec::new();
-		{
-			let _clipboard = clipboard_win::Clipboard::new_attempts(10).unwrap();
-			raw::get_vec(CF_DIB, &mut dib).unwrap();
-		}
-		assert!(dib.len() >= size_of::<BITMAPINFOHEADER>());
-		let dib_header: BITMAPINFOHEADER =
-			unsafe { std::ptr::read_unaligned(dib.as_ptr() as *const BITMAPINFOHEADER) };
-		assert_eq!(
-			(dib_header.biWidth, dib_header.biHeight, dib_header.biBitCount),
-			(WIDTH, HEIGHT, 32)
-		);
-		let masks = if dib_header.biCompression == BI_BITFIELDS as u32 { 12 } else { 0 };
-		let start = dib_header.biSize as usize + masks;
-		let rgb = |px: &[u8]| px.chunks(4).map(|p| [p[0], p[1], p[2]]).collect::<Vec<_>>();
-		assert_eq!(rgb(&dib[start..start + pixels.len()]), rgb(&pixels));
 	}
 }
