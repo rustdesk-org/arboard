@@ -276,7 +276,10 @@ mod image_data {
 		let pixel_data_start = if has_profile {
 			header.bV5ProfileData as isize + header.bV5ProfileSize as isize
 		} else {
-			(header_size + appended_bitfield_mask_len(header, dibv5)) as isize
+			let start = header_size
+				.saturating_add(appended_bitfield_mask_len(header, dibv5))
+				.saturating_add(color_table_len(header));
+			isize::try_from(start).unwrap_or(isize::MAX)
 		};
 
 		if !dibv5_holds_declared_data(header, pixel_data_start, dibv5.len()) {
@@ -341,6 +344,21 @@ mod image_data {
 		}
 	}
 
+	/// Length of the colour table between the header and the pixel data. A bitmap of 1 to 8 bits
+	/// per pixel has `bV5ClrUsed` entries, or all `2^bV5BitCount` when that is 0. Other bitmaps
+	/// have a table only when `bV5ClrUsed` is set. Windows' own `CF_DIBV5` conversion reads the
+	/// pixels of a `BI_BITFIELDS` bitmap without skipping a table, so none is counted for it.
+	fn color_table_len(header: &BITMAPV5HEADER) -> usize {
+		if header.bV5Compression == BI_BITFIELDS {
+			return 0;
+		}
+		let colors = match header.bV5ClrUsed as usize {
+			0 if (1..=8).contains(&header.bV5BitCount) => 1 << header.bV5BitCount,
+			n => n,
+		};
+		colors.saturating_mul(size_of::<RGBQUAD>())
+	}
+
 	/// Whether `header` can be sized here and `len` bytes hold everything `CreateDIBitmap` reads for
 	/// it: the header with its colour table, and the pixel rows from `pixel_data_start`. Clipboard
 	/// data comes from other processes, and Windows does not check it against its header.
@@ -351,8 +369,9 @@ mod image_data {
 	) -> bool {
 		use windows_sys::Win32::Graphics::Gdi::{BI_JPEG, BI_PNG, BI_RLE4, BI_RLE8};
 
-		// Without a profile the pixels are read right after a full BITMAPV5HEADER, and GDI reads a
-		// 12-byte BITMAPCOREHEADER's fields at other offsets. Every DIB has exactly one plane.
+		// Without a profile the pixel offset is counted from the end of a full BITMAPV5HEADER, and
+		// GDI reads a 12-byte BITMAPCOREHEADER's fields at other offsets. Every DIB has exactly one
+		// plane.
 		if (header.bV5Size as usize) < size_of::<BITMAPV5HEADER>() || header.bV5Planes != 1 {
 			return false;
 		}
@@ -1498,6 +1517,30 @@ mod tests {
 		assert_eq!(image.width, 2);
 		assert_eq!(image.height, 1);
 		assert_eq!(image.bytes.as_ref(), &[10, 20, 30, 0, 40, 50, 60, 0]);
+	}
+
+	/// Regression test: the pixels of an indexed bitmap follow its colour table, and reading them
+	/// right after the header decoded the table as pixels.
+	#[test]
+	fn read_cf_dibv5_skips_the_color_table() {
+		// A 2×1 8-bit bitmap with the row [1, 0] and `bV5ClrUsed` 0, so all 256 colours are in the
+		// table. Colour 0 is red and colour 1 is blue.
+		let mut data = dibv5_test_data(2, 1, BI_RGB, 0, &[1, 0, 0, 0]);
+		let mut header: BITMAPV5HEADER = unsafe { std::ptr::read_unaligned(data.as_ptr().cast()) };
+		header.bV5BitCount = 8;
+		unsafe { std::ptr::write_unaligned(data.as_mut_ptr().cast(), header) };
+		let mut table = vec![0; 256 * 4];
+		table[..8].copy_from_slice(&[0, 0, 255, 0, 255, 0, 0, 0]);
+		let header_size = size_of::<BITMAPV5HEADER>();
+		data.splice(header_size..header_size, table);
+
+		let ImageData::Rgba(image) = read_cf_dibv5(&data).unwrap() else {
+			panic!("expected RGBA image");
+		};
+
+		assert_eq!(image.width, 2);
+		assert_eq!(image.height, 1);
+		assert_eq!(image.bytes.as_ref(), &[0, 0, 255, 255, 255, 0, 0, 255]);
 	}
 
 	/// A clipboard block can be larger than the image it holds; spare bytes
