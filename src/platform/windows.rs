@@ -830,8 +830,9 @@ impl<'clipboard> Get<'clipboard> {
 	}
 
 	/// Whether CF_BITMAP comes before CF_DIB and CF_DIBV5 in the clipboard's format list. Windows
-	/// lists the format an app placed before the formats it converts it to, so this is true when the
-	/// DIB formats are built from an app's bitmap. It is also true if the list cannot be read.
+	/// lists the format an app placed before the formats it converts it to, so this is true
+	/// whenever the DIB formats are built from an app's bitmap. It is also true when an app lists
+	/// CF_BITMAP before DIB formats it placed itself, and when the list cannot be read.
 	fn bitmap_is_original() -> bool {
 		use clipboard_win::formats::{CF_BITMAP, CF_DIB, CF_DIBV5};
 		clipboard_win::EnumFormats::new()
