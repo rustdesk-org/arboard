@@ -817,7 +817,9 @@ impl<'clipboard> Get<'clipboard> {
 		// Windows build CF_DIB from that CF_DIBV5. Its repeated BI_BITFIELDS masks then become the
 		// first three pixels of CF_DIB, so CF_DIB readers such as browsers paste a shifted image.
 		// Render CF_DIB first; if that fails, the read below goes on as before.
-		let _ = clipboard_win::raw::get_clipboard_data(clipboard_win::formats::CF_DIB);
+		if Self::bitmap_is_original() {
+			let _ = clipboard_win::raw::get_clipboard_data(clipboard_win::formats::CF_DIB);
+		}
 
 		let mut data = Vec::new();
 
@@ -825,6 +827,16 @@ impl<'clipboard> Get<'clipboard> {
 			.map_err(|e| map_error_code("failed to read clipboard image data", e))?;
 
 		image_data::read_cf_dibv5(&data)
+	}
+
+	/// Whether CF_BITMAP comes before CF_DIB and CF_DIBV5 in the clipboard's format list. Windows
+	/// lists the format an app placed before the formats it converts it to, so this is true when the
+	/// DIB formats are built from an app's bitmap. It is also true if the list cannot be read.
+	fn bitmap_is_original() -> bool {
+		use clipboard_win::formats::{CF_BITMAP, CF_DIB, CF_DIBV5};
+		clipboard_win::EnumFormats::new()
+			.find(|f| matches!(*f, CF_BITMAP | CF_DIB | CF_DIBV5))
+			.map_or(true, |f| f == CF_BITMAP)
 	}
 
 	fn image_png(native: bool) -> Result<ImageData<'static>, Error> {
