@@ -468,8 +468,9 @@ mod image_data {
 	fn dibv5_alpha_format(header: &BITMAPV5HEADER) -> Dibv5AlphaFormat {
 		// Some applications set bV5AlphaMask even with BI_RGB, despite the docs
 		// saying the high byte is unused for BI_RGB. Preserve alpha whenever the
-		// producer explicitly provides an alpha mask.
-		if header.bV5AlphaMask != 0 {
+		// producer explicitly provides an alpha mask. Firefox sets one even on 24-bit
+		// bitmaps, which have no alpha byte.
+		if header.bV5AlphaMask != 0 && header.bV5BitCount == 32 {
 			return Dibv5AlphaFormat::Present;
 		}
 
@@ -1499,6 +1500,24 @@ mod tests {
 		assert_eq!(image.width, 2);
 		assert_eq!(image.height, 1);
 		assert_eq!(image.bytes.as_ref(), &[0, 0, 0, 255, 0, 0, 0, 255]);
+	}
+
+	/// Regression test: Firefox copies images as 24-bit `BI_RGB` with an alpha mask in the header.
+	/// Trusting that mask made the whole image transparent.
+	#[test]
+	fn read_cf_dibv5_ignores_the_alpha_mask_of_a_24_bit_bitmap() {
+		let mut data = dibv5_test_data(2, 1, BI_RGB, 0xff000000, &[30, 20, 10, 60, 50, 40, 0, 0]);
+		let mut header: BITMAPV5HEADER = unsafe { std::ptr::read_unaligned(data.as_ptr().cast()) };
+		header.bV5BitCount = 24;
+		unsafe { std::ptr::write_unaligned(data.as_mut_ptr().cast(), header) };
+
+		let ImageData::Rgba(image) = read_cf_dibv5(&data).unwrap() else {
+			panic!("expected RGBA image");
+		};
+
+		assert_eq!(image.width, 2);
+		assert_eq!(image.height, 1);
+		assert_eq!(image.bytes.as_ref(), &[10, 20, 30, 255, 40, 50, 60, 255]);
 	}
 
 	/// Rebuilds `dibv5_test_data` in the layout Windows actually produces when
